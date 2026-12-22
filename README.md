@@ -2,164 +2,44 @@
 
 This project is a fork of the `dongle/hw301` directory from [kamgurgul/mib2q-carplay](https://github.com/kamgurgul/mib2q-carplay) by [kamgurgul](https://github.com/kamgurgul).
 
-## Universal USB transport (v1182)
+## Overview
 
-[Build](#build) and [flash](#flash) from the repository root. Check `/clbuild.txt` for the build ID. The APP version stays at 129.
+This firmware lets the **HW301** wireless CarPlay adapter relay the main screen
+(Stream 110) and a separate instrument cluster map (Stream 111). Use **v1182**
+for everyday use or **v1183** for diagnostics. Both build on upstream v1180.
 
-Stream 111 follows the USB session on each connection. Paired sessions (including
-PSA NAC) use the pairing API tested in v1183 R3. Unpaired sessions keep AES-CTR.
-If pairing support is missing for a paired session, Stream 111 stays off.
+## Compatibility
 
-Firmware-mod workspace for the **HW301** wireless CarPlay dongle (setup Wi-Fi
-`smartBox-xxxx`, [web UI and API](#flash); Allwinner V851S, Linux 4.9, musl).
-The custom image adds the Audi Virtual Cockpit cluster map. Normal CarPlay stays
-on the MMI, and a dedicated iOS cluster stream (111) goes to the head unit's altscreen hook.
+First verify that the map appears on the cluster with the iPhone connected directly by USB.
+This repository contains dongle firmware only. The head unit must support the second display.
 
-Supported from **mib2q-carplay 1.3** (the head-unit hook opens the cluster stream for this
-dongle only from that release). User guide: [docs/deploy/hw301-dongle.md](../../docs/deploy/hw301-dongle.md).
-How it works, what was learned, and what failed: **[FINDINGS.md](FINDINGS.md)**.
-The head-unit side lives in the repo root (`altscreen_hook/`, `scripts/`, `mods/`).
+| Head unit | Setup | In-car verification |
+|---|---|---|
+| PSA NAC with Visteon cluster | Patch 06 with cluster video enabled | The cluster map works over paired USB with v1182. |
+| Audi MHI2Q with Virtual Cockpit | [Upstream installation](https://github.com/kamgurgul/mib2q-carplay/blob/v1.7/docs/deploy/hw301-dongle.md) with Cluster video ON | Upstream reported success with v1180. This fork has not been tested on Audi. |
 
-## Upstream image v1180
+## Features
 
-Custom images are not committed. Every published release, from 1.6 on, carries the newest build
-as release assets: `hw301_v1180.tar` (the image to flash), `hw301_v1181.tar` (the same version
-with logging) and `hw301_SHA256SUMS.txt`. CI builds them from that release's source
-([hw301-firmware.yml](../../.github/workflows/hw301-firmware.yml), see [Build](#build)), so each
-release's images have their own build marker. Older images: [Earlier images](#earlier-images).
+- Stream 111 selects the USB transport on each connection. Paired sessions use
+  ChaCha20-Poly1305 and unpaired sessions use AES-CTR. If the pairing API is
+  unavailable for a paired session, the dongle skips Stream 111.
+- The adapter retains the current cluster view when the iPhone reconnects.
+- The iAP2 bridge forwards navigation guidance, battery level and charging state
+  to head units that support them.
 
-Upstream v1180 is the base image: v1178 plus the iPhone's battery for the cockpit's phone tab. The stock
-relay never passes the iAP2 power messages, so the car got no battery through the dongle.
-The bridge now adds them to the phone Identify, asks the phone for battery level and charging
-state once the car asks, and passes the phone's PowerUpdate to the car with those two values
-only (FINDINGS "Battery bridge"). If the phone rejects the Identify, the battery goes off and
-route guidance stays. Everything else is v1178. Car-tested (reported 2026-12-03), after a
-first car pass on 2026-11-29 as v1181.
-v1181 is the same version with logging in the upstream release.
+## Firmware versions
 
-v1178 (marker `v1178-20261124092549`) is the previous image: v1176
-plus the car's current view for a phone that reconnects within a car session (issue #68).
-The dongle keeps the car's cluster display for the whole car session, so until v1176 such
-a phone started in the view from the start of that session. From v1178 its `/info` takes `initialViewArea` and `adjacentViewAreas` from the
-car's latest `updateViewArea` (dongle log: `/info initialViewArea=N from the car's last
-updateViewArea`). Everything else is v1176. Car-tested (reported 2026-11-25).
-v1179 is the same version with logging.
-
-v1176 (marker `v1176-20261104084344`) is the image before that:
-v1172 plus the route guidance bridge, which relays iAP2 route
-guidance (0x5200-0x5204) between the car and the iPhone, so the HUD and the cluster
-maneuver arrow work through the dongle. Route guidance passed a first car test on
-2026-10-28. v1177 is the same version with logging.
-
-v1172 (marker `v1172-20261027093548`) is made for mib2q-carplay 1.4. It replaces the dongle's single-screen
-proxy boundary and uses the car's normal second-display advertisement, SETUP and
-commands. Stream 111 has its own connection ID, returned data port and encryption
-state. The dongle reports `model=HW301`; the head unit needs no HW301-specific protocol.
-v1173 is the same version with logging (`build_dual.sh optA`).
-
-The previous release v1167 stays supported through the head unit's
-legacy listener. **v1172 passed a first car test on 2026-10-27** (as v1173); layout
-and menu switching, unplug/replug and phone Wi-Fi loss are still to be tested.
-Builds do not flash hardware. Architecture, ABI
-evidence, test coverage and the car result are in
-[FINDINGS.md](FINDINGS.md#current-source-v1172-native-proxy-candidate).
-
-## Layout
-
-| path | what |
-|---|---|
-| `fw/hw301_v129.tar`, `fw/v129/` | **official** stock v1.29: OTA tar + `app.img` + md5 (the build input and the rollback image) |
-| `fw/hw301_v126.tar` | official stock v1.26 |
-| release assets | `hw301_v1180.tar` (**newest custom image**), `hw301_v1181.tar` (same version with logging), `hw301_SHA256SUMS.txt`: built by CI for every published release, not committed. Earlier versions: [Earlier images](#earlier-images) |
-| `fw/rollback/restore-app-v129-at-0x7e0000.bin` | FEL restore image of the `app` partition (stock v129 `app.img` padded to 0x3f0000) |
-| `work/src/cluster_dual.c` | the shim (installed as `libCoreUtils.so`) |
-| `work/tools/` | `build_dual.sh` → `build.sh` → `repack.sh`, `check_imports.sh`, `xcc.sh`, `flash_local.py`, `getlogs.py`, `fel_backup.sh`, `xref.py`/`findref.py` |
-| `work/ghidra/` | saved decompilation dumps + the scripts that made them (the other exploratory scripts are kept locally, git-ignored) |
-| `work/cmp/vendor_pos0.json` | a vendor upload chunk (reference for the flash JSON format) |
-| `dongle_dump.py`, `fw_download.py` | dump the web UI / fetch stock firmware from the vendor |
-
-Not committed (`../.gitignore`): custom images (`*.tar` outside the stock ones above),
-`work/out/`, `work/build-v*/` (build output),
-`work/logs/` (device logs), `work/rollback/` (your own FEL flash dumps),
-`work/third_party/` (xfel), `fw/v*/root/` (`unsquashfs fw/v129/app.img`).
-
-## Build
-
-Needs Docker (muslcc toolchain, alpine) and squashfs-tools (`brew install squashfs`, or
-`apt install squashfs-tools` on Linux/WSL).
-
-```bash
-./work/tools/build_dual.sh release      # -> work/out/hw301_v1182.tar
-./work/tools/build_dual.sh optA         # -> work/out/hw301_v1183.tar (v1182 + logging and H.264 dump)
-```
-
-The build refuses an image whose shim imports a symbol the dongle cannot resolve.
-It also checks the SHA-256 hashes of stock `CPAAProxyEx`, `libAirPlay.so`,
-`libCoreUtils.so` and `libiAP2Link.so` with [check_native_abi.py](work/tools/check_native_abi.py).
-The native proxy uses inspected v129 offsets (`+0x3ec`, `0x190`, `0x2b8`), so a
-`Native proxy ABI mismatch` means the input binaries need to be checked before
-building against them. Use the tracked stock v129 image.
-
-A rebuild changes only the build marker (`web/clbuild.txt`). Rebuilt on Linux from the same
-source, v1180 and v1181 matched the car-tested images file for file apart from the marker,
-with a byte-identical shim `libCoreUtils.so` (checked 2026-12-03). So the images are not
-committed (`*.tar` in `dongle/.gitignore`). Releases get them from CI. From the repo root:
-
-```bash
-scripts/build_hw301_release.sh [out_dir]   # release + optA images and hw301_SHA256SUMS.txt (default out_dir: release/)
-```
-
-[hw301-firmware.yml](../../.github/workflows/hw301-firmware.yml) runs it for every published
-release and attaches the three files to the release. Run the workflow by hand with an empty
-tag to get the images as a workflow artifact (e.g. for a car test before a release), or with a
-tag to rebuild and re-attach them. A new image version is a new OTA code in `build_dual.sh`,
-the only place it is set (`build_dual.sh --code release` prints it).
-
-## Flash
-
-**Bench only.** Power the dongle from a USB charger, unplugged from the car, and join its Wi-Fi.
-Keep power connected throughout the write.
-
-```bash
-IP=192.168.5.1  # default web UI and API address, or use 192.168.1.101
-curl -fsS --max-time 3 "http://$IP/getboxinfos"
-python3 work/tools/flash_local.py work/out/hw301_v1182.tar --host "$IP" --version 1182 --dry-run
-```
-
-Confirm the device name and `"hwtype":301`, then repeat the last command without `--dry-run`.
-After the update, verify with `curl "http://$IP/clbuild.txt"`.
-
-Back to an earlier image: take it from [Earlier images](#earlier-images) and flash it the same
-way with its own code, e.g. `hw301_v1178.tar --version 1178`.
-
-The head unit needs this repo's 1.4 install (1.3 or newer also works, without the wide-view
-switch; v1172 and newer on 1.3.x are not tested) with Cluster video ON.
-
-Test logs, pulled on bench power after a car trip:
-
-```bash
-python3 work/tools/getlogs.py --host "$IP"
-grep -a cluster_dual work/logs/dmesg.log | tail -60
-```
-
-## Earlier images
-
-Custom images were committed under `fw/` up to commit `640d74c` (2026-12-03), so every one of
-them is still in git history:
-
-```bash
-git show 640d74c:dongle/hw301/fw/hw301_v1178.tar > hw301_v1178.tar
-```
-
-Releases 1.3 and 1.3.1 also carry v1166, and 1.4 carries v1176. From 1.6 on, every release carries
-its own build of the newest image. Flash an image with `--version` set to its code (the number
-after `v`).
+The first two rows are builds of this fork. The other rows document
+[upstream releases](https://github.com/kamgurgul/mib2q-carplay/releases).
+Each rebuild gets a new timestamp in `/clbuild.txt`. The stock APP version stays at 129.
 
 | image | marker | what |
 |---|---|---|
-| v1180 | `v1180-20261129185611` | car-tested build of the newest image: v1178 plus the battery bridge (iAP2 power 0xAE00-0xAE02, battery level and charging state only). Car-tested (reported 2026-12-03); first car pass 2026-11-29 as v1181. See FINDINGS "Battery bridge" |
-| v1181 | `v1181-20261129185623` | **same version as v1180** with logging (`build_dual.sh optA`) |
-| v1178 | `v1178-20261124092549` | v1176 plus the car's current view (`initialViewArea`, `adjacentViewAreas`) in `/info` for a phone that reconnects within a car session (issue #68). Car-tested (reported 2026-11-25) |
+| v1182 | `v1182-20261222175117` | v1180 plus automatic USB transport selection for Stream 111. Paired sessions (including PSA NAC) use ChaCha20-Poly1305. Unpaired sessions keep AES-CTR. |
+| v1183 | `v1183-20261222182807` | **same version as v1182** with diagnostic logging and optional H.264 capture (`build_dual.sh optA`) |
+| v1180 | `v1180-20261129185611` | Upstream base, v1178 plus the battery bridge (iAP2 power 0xAE00-0xAE02, battery level and charging state only). Car-tested (reported 2026-12-03); first car pass 2026-11-29 as v1181. See FINDINGS "Battery bridge" |
+| v1181 | `v1181-20261129185623` | **same version as v1180** with upstream logging |
+| v1178 | `v1178-20261124092549` | v1176 plus the car's current view (`initialViewArea`, `adjacentViewAreas`) in `/info` for a phone that reconnects within a car session ([upstream #68](https://github.com/kamgurgul/mib2q-carplay/issues/68)). Car-tested (reported 2026-11-25) |
 | v1179 | `v1179-20261124092559` | **same version as v1178** with logging |
 | v1176 | `v1176-20261104084344` | v1172 plus the route guidance bridge (iAP2 0x5200-0x5204 between car and phone, so the HUD and cluster maneuvers work). First car pass 2026-10-28 with build `v1176-20261028100645` of the same source (never committed). See FINDINGS "Route guidance bridge" |
 | v1177 | `v1177-20261104084350` | **same version as v1176** with logging |
@@ -171,11 +51,67 @@ after `v`).
 | v1162 | `v1162-20261020152434` | older custom release |
 | v1160 | `v1160-20261021065350` | **same version as v1162** (not v1164/v1166) with logging (diagnostic kmsg lines) |
 
+To extract v1178 from a full clone of this fork, run
+`git show 96974e7:fw/hw301_v1178.tar > hw301_v1178.tar`.
+
+## Build
+
+Run from the repository root with Docker running, Python 3 and squashfs-tools
+(`brew install squashfs` on macOS or `apt install squashfs-tools` on Linux).
+
+```bash
+./work/tools/build_dual.sh release  # work/out/hw301_v1182.tar
+./work/tools/build_dual.sh optA     # work/out/hw301_v1183.tar
+```
+
+The build uses `fw/v129/app.img` and checks the stock binaries with
+[check_native_abi.py](work/tools/check_native_abi.py) before packaging
+[cluster_dual.c](work/src/cluster_dual.c) as `libCoreUtils.so`.
+Building does not flash the adapter.
+
+## Flash
+
+**Bench only.** Disconnect the dongle from the car, power it from a stable USB charger
+and join its `smartBox-xxxx` Wi-Fi. Keep power connected throughout the write.
+
+```bash
+IP=192.168.5.1  # use 192.168.1.101 if your dongle serves the API there
+curl -fsS --max-time 3 "http://$IP/getboxinfos"
+```
+
+Confirm the device name and `"hwtype":301`. In the same terminal, select the version
+you built and check the upload plan.
+
+```bash
+VERSION=1182  # 1183 for diagnostics
+python3 work/tools/flash_local.py "work/out/hw301_v$VERSION.tar" --host "$IP" --version "$VERSION" --dry-run
+```
+
+Repeat the last command without `--dry-run` to flash. Wait for `flash reported 100%.`
+and reconnect to the dongle Wi-Fi. Verify the installed build with
+`curl "http://$IP/clbuild.txt"`.
+
+## Diagnostics
+
+v1183 adds diagnostic logging. H.264 recording is off unless
+`/mnt/UDISK/cluster_dump.on` exists on the dongle. When enabled, the dongle
+writes cluster frames to `/mnt/UDISK/c111.h264`.
+
+After a drive, reconnect on bench power using the [same IP](#flash) and fetch the logs.
+
+```bash
+python3 work/tools/getlogs.py --host "$IP"
+grep -a cluster_dual work/logs/dmesg.log | tail -60
+```
+
+[.gitignore](.gitignore) excludes local builds, logs, personal flash backups
+(`work/rollback/`), third-party tools and extracted firmware. Keep backups private.
+
 ## Rollback
 
-### 1. Over Wi-Fi (the dongle still boots: LED on, `smartBox` AP up)
+### 1. Over Wi-Fi
 
-Flash the official image with the same bench setup:
+If the API still responds, use the [same bench setup and IP](#flash) to restore stock v129.
 
 ```bash
 python3 work/tools/flash_local.py fw/hw301_v129.tar --host "$IP" --version 129
@@ -184,7 +120,9 @@ curl "http://$IP/clbuild.txt"    # 404 = stock (only custom images carry the mar
 
 v1.26 (`fw/hw301_v126.tar --version 126`) also works.
 
-### 2. Over FEL (soft-brick: no LED, no Wi-Fi, no USB after a flash)
+### 2. Over FEL
+
+These instructions apply to the RSY03 V1.0 board (V851S) documented in [fel_backup.sh](work/tools/fel_backup.sh). Verify your board revision and flash layout before proceeding. An unlit LED alone does not mean recovery is needed.
 
 Only the `app` partition (0x7e0000, 0x6c0000 long) is written by an OTA, so a soft-brick
 is fixed by writing stock `app.img` back there over USB. You do not need a programmer or
@@ -219,3 +157,10 @@ any soldering. Recovery takes about 5 minutes.
 
 To make a restore image from a different stock `app.img`, pad it to the next 64 KiB boundary
 with the bytes that follow it in your own dump at 0x7e0000+size. Write the result at 0x7e0000.
+
+## Credits
+
+Thanks to [kamgurgul](https://github.com/kamgurgul) for the original
+[HW301 implementation](https://github.com/kamgurgul/mib2q-carplay/tree/v1.7/dongle/hw301).
+See [FINDINGS.md](FINDINGS.md) for the upstream development notes and [LICENSE](LICENSE)
+for the GPLv3 terms.

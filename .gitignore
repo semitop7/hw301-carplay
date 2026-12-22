@@ -1,3 +1,6 @@
 work/build-v*/
 work/out/
 work/logs/
+work/rollback/
+work/third_party/
+fw/v*/root/
