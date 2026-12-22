@@ -4,16 +4,14 @@ This project is a fork of the `dongle/hw301` directory from [kamgurgul/mib2q-car
 
 ## Universal USB transport (v1182)
 
-Run `bash dongle/hw301/work/tools/build_dual.sh release` from the repository root.
-Output is `dongle/hw301/work/out/hw301_v1182.tar`. Check /clbuild.txt for the
-build marker. The stock APP version still reports 129.
+[Build](#build) and [flash](#flash) from the repository root. Check `/clbuild.txt` for the build ID. The APP version stays at 129.
 
 Stream 111 follows the USB session on each connection. Paired sessions (including
 PSA NAC) use the pairing API tested in v1183 R3. Unpaired sessions keep AES-CTR.
 If pairing support is missing for a paired session, Stream 111 stays off.
 
 Firmware-mod workspace for the **HW301** wireless CarPlay dongle (setup Wi-Fi
-`smartBox-xxxx`, page `http://192.168.5.1`; Allwinner V851S, Linux 4.9, musl).
+`smartBox-xxxx`, [web UI and API](#flash); Allwinner V851S, Linux 4.9, musl).
 The custom image adds the Audi Virtual Cockpit cluster map. Normal CarPlay stays
 on the MMI, and a dedicated iOS cluster stream (111) goes to the head unit's altscreen hook.
 
@@ -37,7 +35,7 @@ state once the car asks, and passes the phone's PowerUpdate to the car with thos
 only (FINDINGS "Battery bridge"). If the phone rejects the Identify, the battery goes off and
 route guidance stays. Everything else is v1178. Car-tested (reported 2026-12-03), after a
 first car pass on 2026-11-29 as v1181.
-v1181 is the same version with logging (`build_dual.sh optA`).
+v1181 is the same version with logging in the upstream release.
 
 v1178 (marker `v1178-20261124092549`) is the previous image: v1176
 plus the car's current view for a phone that reconnects within a car session (issue #68).
@@ -91,9 +89,8 @@ Needs Docker (muslcc toolchain, alpine) and squashfs-tools (`brew install squash
 `apt install squashfs-tools` on Linux/WSL).
 
 ```bash
-cd dongle/hw301
 ./work/tools/build_dual.sh release      # -> work/out/hw301_v1182.tar
-./work/tools/build_dual.sh optA         # -> work/out/hw301_v1181.tar (v1180 + logging)
+./work/tools/build_dual.sh optA         # -> work/out/hw301_v1183.tar (v1182 + logging and H.264 dump)
 ```
 
 The build refuses an image whose shim imports a symbol the dongle cannot resolve.
@@ -121,14 +118,16 @@ the only place it is set (`build_dual.sh --code release` prints it).
 ## Flash
 
 **Bench only.** Power the dongle from a USB charger, unplugged from the car, and join its Wi-Fi.
-Do not unplug while the percent is moving. Download `hw301_v1180.tar` from the latest release
-(check it with `sha256sum -c hw301_SHA256SUMS.txt`), or build it as above.
+Keep power connected throughout the write.
 
 ```bash
-python3 work/tools/flash_local.py ~/Downloads/hw301_v1180.tar --version 1180 --dry-run   # 127 chunks, sends nothing
-python3 work/tools/flash_local.py ~/Downloads/hw301_v1180.tar --version 1180
-curl http://192.168.5.1/clbuild.txt                                                      # v1180-<build date and time>
+IP=192.168.5.1  # default web UI and API address, or use 192.168.1.101
+curl -fsS --max-time 3 "http://$IP/getboxinfos"
+python3 work/tools/flash_local.py work/out/hw301_v1182.tar --host "$IP" --version 1182 --dry-run
 ```
+
+Confirm the device name and `"hwtype":301`, then repeat the last command without `--dry-run`.
+After the update, verify with `curl "http://$IP/clbuild.txt"`.
 
 Back to an earlier image: take it from [Earlier images](#earlier-images) and flash it the same
 way with its own code, e.g. `hw301_v1178.tar --version 1178`.
@@ -139,7 +138,7 @@ switch; v1172 and newer on 1.3.x are not tested) with Cluster video ON.
 Test logs, pulled on bench power after a car trip:
 
 ```bash
-python3 work/tools/getlogs.py --out work/logs
+python3 work/tools/getlogs.py --host "$IP"
 grep -a cluster_dual work/logs/dmesg.log | tail -60
 ```
 
@@ -179,8 +178,8 @@ after `v`).
 Flash the official image with the same bench setup:
 
 ```bash
-python3 work/tools/flash_local.py fw/hw301_v129.tar --version 129
-curl http://192.168.5.1/clbuild.txt    # 404 = stock (only custom images carry the marker)
+python3 work/tools/flash_local.py fw/hw301_v129.tar --host "$IP" --version 129
+curl "http://$IP/clbuild.txt"    # 404 = stock (only custom images carry the marker)
 ```
 
 v1.26 (`fw/hw301_v126.tar --version 126`) also works.

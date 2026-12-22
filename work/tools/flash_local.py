@@ -119,7 +119,7 @@ def main():
         elif time.time() - t_moved > 60:
             print(f"\n  no progress for 60s; last reply {r}."); break
         time.sleep(0.25)
-    print("\nverify with: curl http://192.168.5.1/clbuild.txt  (then re-plug)")
+    print(f"\nverify with: curl http://{a.host}/clbuild.txt  (then re-plug)")
 
 if __name__ == "__main__":
     main()
