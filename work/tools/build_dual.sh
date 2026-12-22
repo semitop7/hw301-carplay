@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Build the HW301 dual-screen (Virtual Cockpit) image from cluster_dual.c.
-# No dongle shell needed: every option is baked in at compile time.
+# No dongle shell needed: USB transport is selected per session.
 #
 #   build_dual.sh [target]          target = release | release-input | optA | optA-input
 #   build_dual.sh --code [target]   print the target's OTA version code, build nothing
 #
-#   release        -> hw301_v1180.tar  native proxy + route guidance and battery bridge + car view at phone reconnect (#68), diagnostics off
+#   release        -> hw301_v1182.tar  automatic paired or legacy USB
 #   release-input  -> hw301_v1174.tar  Input ChaCha key diagnostic
 #   optA           -> hw301_v1181.tar  same as release + logging
 #   optA-input     -> hw301_v1175.tar  logging + Input key diagnostic
@@ -35,7 +35,7 @@ print_code=0
 if [ "${1:-}" = --code ]; then print_code=1; shift; fi
 
 case "${1:-release}" in
-  release)       code=1180 extra="-DCLUSTER_DIAG=0" ;;
+  release)       code=1182 extra="-DCLUSTER_DIAG=0" ;;
   release-input) code=1174 extra="-DCLUSTER_DIAG=0 -DCLUSTER_KEY_INPUT=1" ;;
   optA)          code=1181 extra="" ;;
   optA-input)    code=1175 extra="-DCLUSTER_KEY_INPUT=1" ;;

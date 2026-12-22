@@ -1,5 +1,15 @@
 # HW301 CarPlay dongle
 
+## Universal USB transport (v1182)
+
+Run `bash dongle/hw301/work/tools/build_dual.sh release` from the repository root.
+Output is `dongle/hw301/work/out/hw301_v1182.tar`. Check /clbuild.txt for the
+build marker. The stock APP version still reports 129.
+
+Stream 111 follows the USB session on each connection. Paired sessions (including
+PSA NAC) use the pairing API tested in v1183 R3. Unpaired sessions keep AES-CTR.
+If pairing support is missing for a paired session, Stream 111 stays off.
+
 Firmware-mod workspace for the **HW301** wireless CarPlay dongle (setup Wi-Fi
 `smartBox-xxxx`, page `http://192.168.5.1`; Allwinner V851S, Linux 4.9, musl).
 The custom image adds the Audi Virtual Cockpit cluster map. Normal CarPlay stays
@@ -10,7 +20,7 @@ dongle only from that release). User guide: [docs/deploy/hw301-dongle.md](../../
 How it works, what was learned, and what failed: **[FINDINGS.md](FINDINGS.md)**.
 The head-unit side lives in the repo root (`altscreen_hook/`, `scripts/`, `mods/`).
 
-## Newest image: v1180
+## Upstream image v1180
 
 Custom images are not committed. Every published release, from 1.6 on, carries the newest build
 as release assets: `hw301_v1180.tar` (the image to flash), `hw301_v1181.tar` (the same version
@@ -18,7 +28,7 @@ with logging) and `hw301_SHA256SUMS.txt`. CI builds them from that release's sou
 ([hw301-firmware.yml](../../.github/workflows/hw301-firmware.yml), see [Build](#build)), so each
 release's images have their own build marker. Older images: [Earlier images](#earlier-images).
 
-v1180 (`build_dual.sh release`) is the newest custom image: v1178 plus the iPhone's battery for the cockpit's phone tab. The stock
+Upstream v1180 is the base image: v1178 plus the iPhone's battery for the cockpit's phone tab. The stock
 relay never passes the iAP2 power messages, so the car got no battery through the dongle.
 The bridge now adds them to the phone Identify, asks the phone for battery level and charging
 state once the car asks, and passes the phone's PowerUpdate to the car with those two values
@@ -80,7 +90,7 @@ Needs Docker (muslcc toolchain, alpine) and squashfs-tools (`brew install squash
 
 ```bash
 cd dongle/hw301
-./work/tools/build_dual.sh release      # -> work/out/hw301_v1180.tar
+./work/tools/build_dual.sh release      # -> work/out/hw301_v1182.tar
 ./work/tools/build_dual.sh optA         # -> work/out/hw301_v1181.tar (v1180 + logging)
 ```
 

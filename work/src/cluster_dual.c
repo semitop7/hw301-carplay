@@ -166,6 +166,17 @@ static OSStatus (*r_peer_address)(void *, void *, size_t, void *);
 static void **r_car_client;
 static const uint8_t *r_car_master;
 static void **r_car_pair;
+/* v129 exports a distinct pairing API for the USB client. */
+static OSStatus (*car_derive)(void *, const void *, size_t, const void *, size_t, size_t, uint8_t *);
+static void (*car_seal)(const uint8_t *, const uint8_t *, const void *, size_t, const void *, size_t, void *,
+                        uint8_t *);
+static int car_paired;
+static uint8_t car_tx_key[32], car_tx_nonce[8];
+
+static void wipe_tx(uint8_t *p, size_t n) {
+    volatile uint8_t *v = p;
+    while (n--) *v++ = 0;
+}
 static struct sockaddr_storage g_car_addr;
 static socklen_t g_car_addr_len;
 static uint64_t g_car_cid, g_car_main_cid;
@@ -358,6 +369,8 @@ static void bind_all(void) {
     r_car_client = dlsym_plain(RTLD_DEFAULT, "gAirPlayClient");
     r_car_master = dlsym_plain(RTLD_DEFAULT, "gSessionAesKey");
     r_car_pair = dlsym_plain(RTLD_DEFAULT, "gPairVerifySessionHomeKit");
+    *(void **)&car_derive = dlsym_plain(RTLD_DEFAULT, "ProxyPairingSessionDeriveKey");
+    *(void **)&car_seal = next_sym("chacha20_poly1305_encrypt_all_64x64");
 
     /* SetupProxyScreenSecurityInfo is a CPAAProxyEx (executable) export */
     spssi = dlsym_plain(RTLD_DEFAULT, "SetupProxyScreenSecurityInfo");
@@ -610,6 +623,9 @@ static void clear_pending_car_locked(void) {
     g_car_port = 0;
     g_car_addr_len = 0;
     g_hu_key_valid = 0;
+    car_paired = 0;
+    wipe_tx(car_tx_key, sizeof car_tx_key);
+    memset(car_tx_nonce, 0, sizeof car_tx_nonce);
     memset(g_car_master, 0, sizeof g_car_master);
     memset(g_hu_key, 0, sizeof g_hu_key);
     memset(g_hu_iv, 0, sizeof g_hu_iv);
@@ -961,6 +977,7 @@ static int random_cid(uint64_t *cid) {
 static CFRef car_request(CFRef request) {
     CFRef main = find_stream(request, TYPE_MAIN), out = 0, streams = 0, alt = 0, display = 0;
     uint64_t cid, main_cid = dict_cid(main);
+    uint8_t tx[32] = {0};
     if (get_value(request, "model")) {
         car_reset(1);
         out = cf_dict_copy(0, 0, request);
@@ -981,9 +998,10 @@ static CFRef car_request(CFRef request) {
     if (g_car_display) display = cf_retain(g_car_display);
     pthread_mutex_unlock(&g_lock);
     if (!display) return 0;
-    /* This USB transport uses stock AES. Do not silently downgrade a paired
-     * car transport to AES if a future firmware enables HomeKit here. */
-    if (!r_car_master || !r_car_pair || *r_car_pair) goto done;
+    /* Never fall back to AES for a paired session. */
+    if (!r_car_master || !r_car_pair) goto done;
+    void *const pair = *r_car_pair;
+    if (pair && (!car_derive || !car_seal)) goto done;
     out = cf_dict_copy(0, 0, request);
     streams = cf_array_copy(0, 0, streams_of(request));
     alt = cf_dict_new(0, 0, dict_key_cb, dict_val_cb);
@@ -997,6 +1015,13 @@ static CFRef car_request(CFRef request) {
         cf_dict_set_i64(alt, k_conn, (int64_t)cid);
         if (fps && !set_value(alt, "maxFPS", fps)) goto fail;
     }
+    if (pair) {
+        static const char info[] = "DataStream-Output-Encryption-Key";
+        char salt[48];
+        int n = snprintf(salt, sizeof salt, "DataStream-Salt%llu", (unsigned long long)cid);
+        if (n <= 0 || (size_t)n >= sizeof salt) goto fail;
+        if (car_derive(pair, salt, (size_t)n, info, sizeof info - 1, sizeof tx, tx)) goto fail;
+    }
     cf_array_append(streams, alt);
     cf_dict_set(out, k_streams, streams);
     car_reset_stream();
@@ -1004,7 +1029,13 @@ static CFRef car_request(CFRef request) {
     g_car_cid = cid;
     g_car_main_cid = main_cid;
     g_car_pending = 1;
-    memcpy(g_car_master, r_car_master, 16);
+    car_paired = pair != NULL;
+    if (car_paired) {
+        memcpy(car_tx_key, tx, sizeof tx);
+        g_hu_key_valid = 1;
+    } else {
+        memcpy(g_car_master, r_car_master, 16);
+    }
     pthread_mutex_unlock(&g_lock);
     dlog("native SETUP main=%llu cluster=%llu", (unsigned long long)main_cid, (unsigned long long)cid);
     goto done;
@@ -1012,6 +1043,7 @@ fail:
     if (out) cf_release(out);
     out = 0;
 done:
+    wipe_tx(tx, sizeof tx);
     if (alt) cf_release(alt);
     if (streams) cf_release(streams);
     cf_release(display);
@@ -1662,6 +1694,19 @@ static int relay_config(unsigned rx_gen, int *thread_attached, const ScreenHeade
     return want_kf;
 }
 
+/* g_relay_lock serializes frames and prevents a new car session mid-send.
+ * The authenticated phone frame was opened in place, leaving its tag space.
+ * Configuration records use the unchanged separate path. */
+static int seal_car_frame(ScreenHeader *h, uint8_t *body) {
+    size_t n = h->bodySize;
+    if (!car_seal || n > MAX_BODY - 16 || !memcmp(car_tx_nonce, "\xff\xff\xff\xff\xff\xff\xff\xff", 8)) return 0;
+    h->bodySize += 16;
+    car_seal(car_tx_key, car_tx_nonce, h, sizeof *h, body, n, body, body + n);
+    for (unsigned i = 0; i < sizeof car_tx_nonce; ++i)
+        if (++car_tx_nonce[i]) break;
+    return 1;
+}
+
 /* Relay one decrypted VIDEO_FRAME (body is re-encrypted in place).
  * Returns 1 when the caller should request a key frame from the iPhone. */
 static int relay_frame(unsigned rx_gen, int *thread_attached, ScreenHeader *h, uint8_t *body,
@@ -1678,6 +1723,7 @@ static int relay_frame(unsigned rx_gen, int *thread_attached, ScreenHeader *h, u
     }
     cur = g_hu_gen;
     have = g_hu_key_valid && g_car_port > 0;
+    const int paired = car_paired;
     if (have) {
         memcpy(key, g_hu_key, 16);
         memcpy(iv, g_hu_iv, 16);
@@ -1719,8 +1765,8 @@ static int relay_frame(unsigned rx_gen, int *thread_attached, ScreenHeader *h, u
             } else if (cfd >= 0) {
                 g_relay.fd = cfd;
                 memset(&g_relay.ctx, 0, sizeof g_relay.ctx);
-                g_relay.enc = r_ctr_init(&g_relay.ctx, key, iv) == 0;
-                if (!g_relay.enc) {
+                g_relay.enc = !paired && r_ctr_init(&g_relay.ctx, key, iv) == 0;
+                if (!paired && !g_relay.enc) {
                     relay_drop_locked(1);
                     dlog("car stream AES init failed; no video sent");
                 } else if (cfg && cfg_len &&        /* replay the real config header + body */
@@ -1766,10 +1812,9 @@ static int relay_frame(unsigned rx_gen, int *thread_attached, ScreenHeader *h, u
          * keeping up, as in the car test) sends immediately. */
         struct pollfd wp = {g_relay.fd, POLLOUT, 0};
         if (poll(&wp, 1, HU_WRITE_MS) == 1 && (wp.revents & POLLOUT)) {
-            /* One continuous CTR span over the AVCC AU, matching AES_CTR_Update
-             * in SendProxyScreenFrame and the head unit's decrypt of bodySize
-             * bytes. Config frames are not fed in, so they never advance it. */
-            if (!g_relay.enc || r_ctr_update(&g_relay.ctx, body, h->bodySize, body) != 0) {
+            const int sealed = paired ? seal_car_frame(h, body)
+                                      : g_relay.enc && r_ctr_update(&g_relay.ctx, body, h->bodySize, body) == 0;
+            if (!sealed) {
                 g_relay.err++;
                 relay_drop_locked(1);
                 pthread_mutex_unlock(&g_relay_lock);
