@@ -1,5 +1,7 @@
 # HW301 CarPlay dongle
 
+This project is a fork of the `dongle/hw301` directory from [kamgurgul/mib2q-carplay](https://github.com/kamgurgul/mib2q-carplay) by [kamgurgul](https://github.com/kamgurgul).
+
 ## Universal USB transport (v1182)
 
 Run `bash dongle/hw301/work/tools/build_dual.sh release` from the repository root.
