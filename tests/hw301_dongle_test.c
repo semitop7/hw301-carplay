@@ -408,6 +408,60 @@ static int pair_derive(void *p, const void *salt, size_t sl, const void *info, s
     memset(key, 0x44, n);
     return 0;
 }
+/* Stand in for the native USB sealer so the wire test can identify both outputs. */
+static void paired_seal(const uint8_t *key, const uint8_t *nonce, const void *aad, size_t alen,
+                        const void *src, size_t len, void *dst, uint8_t *tag) {
+    assert(key[0] == 0x44 && nonce[0] == 0 && alen == sizeof(ScreenHeader));
+    assert(((const ScreenHeader *)aad)->bodySize == len + 16 && len == 4 && !memcmp(src, "test", 4));
+    memset(dst, 0x55, len);
+    memset(tag, 0xaa, 16);
+}
+static void test_paired_stream111(void) {
+    CFRef root = profile(), req = stream_request(110, 321), out, resp, filtered;
+    capture_car_info(root);
+    car_pair = (void *)1;
+    car_derive = pair_derive;
+    car_seal = paired_seal;
+
+    /* Failed pairing must leave 110 available and allow a fresh 111 SETUP. */
+    pair_error = -77;
+    out = encode(req);
+    assert(find_stream(out, 110) && !find_stream(out, 111));
+    assert(!g_car_pending && !g_car_cid && !g_hu_key_valid);
+    t_release(out);
+    pair_error = 0;
+    out = encode(req);
+    CFRef sd = find_stream(out, 111);
+    assert(sd && dict_cid(sd) && dict_cid(sd) != 321 && car_paired && g_hu_key_valid && g_car_pending);
+    resp = stream_request(111, dict_cid(sd));
+    set_i64(find_stream(resp, 111), "dataPort", 6200);
+    filtered = decode(resp);
+    assert(!find_stream(filtered, 111) && !g_car_pending && g_car_port == 6200);
+
+    int fds[2], attached = 1;
+    ScreenHeader h = {.bodySize = 4}, wire;
+    uint8_t body[20] = "test", received[20];
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    g_relay.fd = fds[0];
+    g_relay.for_gen = g_hu_gen;
+    g_relay.dead = 0;
+    relay_frame(g_rx_gen, &attached, &h, body, NULL, NULL, 0);
+    assert(recv(fds[1], &wire, sizeof wire, MSG_DONTWAIT) == sizeof wire && wire.bodySize == sizeof body);
+    assert(recv(fds[1], received, sizeof received, MSG_DONTWAIT) == sizeof received);
+    assert(!memcmp(received, body, sizeof body) && received[0] == 0x55 && received[4] == 0xaa && car_tx_nonce[0] == 1);
+
+    car_reset(1);
+    assert(!car_paired && !g_hu_key_valid && !car_tx_nonce[0]);
+    close(fds[1]);
+    car_pair = NULL;
+    car_derive = NULL;
+    car_seal = NULL;
+    t_release(filtered);
+    t_release(resp);
+    t_release(out);
+    t_release(req);
+    t_release(root);
+}
 static int verify_error;
 static void cc_init(void *c, const uint8_t *k, const uint8_t *n) {
     (void)c;
@@ -1299,6 +1353,7 @@ int main(void) {
     test_profile();
     test_native_setup();
     test_car_setup_recovery();
+    test_paired_stream111();
     test_phone_lifecycle();
     test_phone_setup_failures();
     test_controls();
@@ -1315,7 +1370,7 @@ int main(void) {
     t_release(k_streams);
     t_release(k_displays);
     t_release(k_features);
-    puts("OK: native proxy isolation, car metadata/SETUP/keys, controls, reconnect, fail-closed crypto, route guidance "
+    puts("OK: native proxy isolation, car metadata/SETUP/keys, paired Stream 111, controls, reconnect, fail-closed crypto, route guidance "
          "and battery bridge");
     return 0;
 }
