@@ -75,6 +75,7 @@
 #define HU_CONNECT_MS 1000       /* runs on the phone read path: keep it short */
 #define HU_RETRY_S    5             /* pre-connect retry interval */
 #define HU_MAX_TRIES  12          /* per head-unit key generation (~1 min) */
+#define FRAME_STALL_MS 4000        /* no progress on a partial 111 header or its announced body */
 #define HU_WRITE_MS   60           /* max per-frame wait for the head-unit socket; else drop */
 #define KF_LATE_S     3              /* one more key frame this long after the relay attaches */
 #define SPSSI_SIZE    0x2b8         /* SetupProxyScreenSecurityInfo span, v129 */
@@ -1144,7 +1145,14 @@ void *CFBinaryPlistV0Create(CFRef request, size_t *len, OSStatus *err) {
 }
 
 /* ---- socket helpers ---------------------------------------------------- */
-static int read_full(int fd, void *buf, size_t len, unsigned gen, int idle_return) {
+static int64_t monotonic_ms(void) {
+    PlainTime ts;
+    if (clock_plain(CLOCK_MONOTONIC, &ts) != 0) return -1;
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static int read_full(int fd, void *buf, size_t len, unsigned gen, int header, int stall_ms) {
+    int64_t deadline = 0;
     uint8_t *p = buf;
     size_t off = 0;
     while (off < len) {
@@ -1155,13 +1163,25 @@ static int read_full(int fd, void *buf, size_t len, unsigned gen, int idle_retur
         if (stale) return -1;
         struct pollfd pf = {fd, POLLIN, 0};
         ssize_t r;
-        int pr = poll(&pf, 1, 100);
+        int wait = 100;
+        if (off || !header) {
+            int64_t now = monotonic_ms();
+            if (now < 0) return -1;
+            if (!deadline) deadline = now + stall_ms;
+            if (now >= deadline) {
+                dlog("111 stalled %s %zu/%zu bytes; closing receiver", header ? "header" : "body", off, len);
+                errno = ETIMEDOUT;
+                return -1;
+            }
+            if (deadline - now < wait) wait = (int)(deadline - now);
+        }
+        int pr = poll(&pf, 1, wait);
         if (pr < 0) {
             if (errno == EINTR) continue;
             return -1;
         }
         if (pr == 0) {
-            if (off == 0 && idle_return) return 2;
+            if (off == 0 && header) return 2;
             continue;
         }
         r = read(fd, p + off, len - off);
@@ -1170,14 +1190,9 @@ static int read_full(int fd, void *buf, size_t len, unsigned gen, int idle_retur
             return r == 0 ? 0 : -1;
         }
         off += (size_t)r;
+        deadline = 0;
     }
     return 1;
-}
-
-static int64_t monotonic_ms(void) {
-    PlainTime ts;
-    if (clock_plain(CLOCK_MONOTONIC, &ts) != 0) return -1;
-    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
 static int wait_writable_until(int fd, int64_t deadline) {
@@ -2036,7 +2051,7 @@ static void *rx_thread(void *varg) {
             }
         }
 #endif
-        rr = read_full(c, &h, sizeof h, a.gen, 1);
+        rr = read_full(c, &h, sizeof h, a.gen, 1, FRAME_STALL_MS);
         if (rr == 2) continue;
         if (rr <= 0) break;
         if (h.bodySize > MAX_BODY) {
@@ -2054,7 +2069,7 @@ static void *rx_thread(void *varg) {
                 *capacity = h.bodySize;
             }
             body = *buf;
-            if (read_full(c, body, h.bodySize, a.gen, 0) <= 0) break;
+            if (read_full(c, body, h.bodySize, a.gen, 0, FRAME_STALL_MS) <= 0) break;
         }
 
         if (h.opcode == OP_VIDEO_CONFIG) {

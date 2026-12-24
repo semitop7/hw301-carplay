@@ -486,6 +486,20 @@ static size_t cc_verify(void *c, void *d, const uint8_t *tag, int *err) {
     *err = verify_error;
     return 0;
 }
+static void test_stream111_stall(void) {
+    int fds[2];
+    uint8_t buf[4];
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    /* Idle between frames remains valid even beyond the test stall budget. */
+    assert(read_full(fds[0], buf, sizeof buf, g_rx_gen, 1, 10) == 2);
+    assert(write(fds[1], "abcd", 4) == 4);
+    assert(read_full(fds[0], buf, sizeof buf, g_rx_gen, 1, 10) == 1 && !memcmp(buf, "abcd", 4));
+    assert(read_full(fds[0], buf, sizeof buf, g_rx_gen, 0, 10) == -1 && errno == ETIMEDOUT);
+    assert(write(fds[1], "a", 1) == 1);
+    assert(read_full(fds[0], buf, sizeof buf, g_rx_gen, 1, 10) == -1 && errno == ETIMEDOUT);
+    close(fds[0]);
+    close(fds[1]);
+}
 static void test_phone_lifecycle(void) {
     CFRef session = t_new(1), req = stream_request(111, 77), resp = NULL, root = profile();
     int fds[2];
@@ -1398,6 +1412,7 @@ int main(void) {
     test_native_setup();
     test_car_setup_recovery();
     test_paired_stream111();
+    test_stream111_stall();
     test_phone_lifecycle();
     test_phone_setup_failures();
     test_controls();
