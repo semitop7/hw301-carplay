@@ -500,12 +500,19 @@ static void test_stream111_stall(void) {
     close(fds[0]);
     close(fds[1]);
 }
+/* The v129 pairing pointer lies beyond sizeof(test_cf) on 32-bit hosts. */
+static CFRef phone_session(void) {
+    union { test_cf cf; uint8_t bytes[0x3ec + sizeof(void *)]; } *session = calloc(1, sizeof *session);
+    assert(session);
+    session->cf.type = 1;
+    session->cf.refs = 1;
+    return &session->cf;
+}
 static void test_phone_lifecycle(void) {
-    CFRef session = t_new(1), req = stream_request(111, 77), resp = NULL, root = profile();
+    CFRef session = phone_session(), req = stream_request(111, 77), resp = NULL, root = profile();
     int fds[2];
     uint8_t done = 9;
     unsigned gen;
-    /* test_cf has enough aligned storage for the v129 pairing-session pointer. */
     {
         void *pair = (void *)1;
         memcpy((char *)session + 0x3ec, &pair, sizeof pair);
@@ -549,7 +556,7 @@ static void test_phone_lifecycle(void) {
     t_release(root);
 }
 static void test_phone_setup_failures(void) {
-    CFRef session = t_new(1), root = profile();
+    CFRef session = phone_session(), root = profile();
     int mixed, fault;
     void *pair = (void *)1;
     memcpy((char *)session + 0x3ec, &pair, sizeof pair);
