@@ -1083,6 +1083,20 @@ static void test_rgd_bridge(void) {
     iAP2LinkQueueSendData(NULL, m, (uint32_t)n, 1, NULL, NULL);
     assert(sent_calls == 7 && sent_len == n);
 }
+static void test_usb_recovery_budget(void) {
+    struct usb_recovery r = {.attempts = 2, .first_ack = -1};
+    usb_recovery_progress(&r, 1, 1, 1000);
+    usb_recovery_progress(&r, 1, 0, 62000);
+    assert(r.attempts == 2); /* elapsed time without new ACKs */
+    usb_recovery_progress(&r, 1, 1, 63000);
+    assert(r.attempts == 2); /* long silence starts a fresh interval */
+    usb_recovery_progress(&r, 0, 0, 64000);
+    usb_recovery_progress(&r, 1, 1, 65000);
+    usb_recovery_progress(&r, 1, 1, 124999);
+    assert(r.attempts == 2);
+    usb_recovery_progress(&r, 1, 1, 125000);
+    assert(!r.attempts);
+}
 static void test_rgd_retry(void) {
     uint8_t m[16];
     size_t n = msg(m, RGD_START, NULL, 0);
@@ -1422,6 +1436,7 @@ int main(void) {
     test_rgd_identify();
     test_rgd_bridge();
     test_rgd_retry();
+    test_usb_recovery_budget();
     test_pwr_bridge();
     test_regressions();
     car_reset(1);

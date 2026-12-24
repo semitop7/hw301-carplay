@@ -3151,8 +3151,30 @@ static void rgd_bind(void) {
          g_pwr.off ? "off" : "on", r_rl_create != 0, r_queue_send != 0, r_car_ready != 0, r_phone_ready != 0);
 }
 
+/* Only ACK advances accepted by the native USB FSM count as progress. */
+struct usb_recovery {
+    unsigned attempts;
+    int64_t first_ack, last_ack;
+};
+
+static void usb_recovery_progress(struct usb_recovery *r, int connected, int advanced, int64_t now) {
+    if (!connected) {
+        r->first_ack = -1;
+        return;
+    }
+    if (!advanced || now < 0) return;
+    if (r->first_ack < 0 || now - r->last_ack > 60000) r->first_ack = now;
+    r->last_ack = now;
+    if (now - r->first_ack >= 60000) {
+        r->attempts = 0;
+        r->first_ack = -1;
+        if (CLUSTER_DIAG) usb_log(0, "recovery budget restored after stable ACKs");
+    }
+}
+
 int iAP2LinkRunLoopRunOnce(void *loop, void *packet) {
-    static unsigned attempts, rx, ack, timeouts;
+    static struct usb_recovery recovery = {.first_ack = -1};
+    static unsigned rx, ack, timeouts;
     pthread_once(&g_rgd_once, rgd_bind);
     if (!r_run_once) return 0;
     if (!loop || loop != __atomic_load_n(&usb_loop, __ATOMIC_ACQUIRE)) return r_run_once(loop, packet);
@@ -3161,6 +3183,7 @@ int iAP2LinkRunLoopRunOnce(void *loop, void *packet) {
     if (!fsm || link != __atomic_load_n(&usb_link, __ATOMIC_RELAXED)) return r_run_once(loop, packet);
 
     unsigned before = fsm[3], events = usb_events(loop);
+    uint8_t prior_ack = ((uint8_t *)link)[0x2e];
     if (CLUSTER_DIAG) {
         if (!before || (events & 1)) packets = last_ack_ms = eaks = retries = deferred = blocked = 0;
         if (events & 16) ++timeouts;
@@ -3194,7 +3217,14 @@ int iAP2LinkRunLoopRunOnce(void *loop, void *packet) {
                 pending ? pending[0] : 0, pending ? pending[1] : 0, usb_inflight(l), USB_DATA_LIMIT, deferred, blocked,
                 timeouts, retries, eaks, ack, last_ack_ms);
     }
-    if (!before || after == USB_DETACHED || (events & 2)) attempts = rx = ack = timeouts = 0;
+    if (!before || after == USB_DETACHED || (events & 2)) {
+        recovery = (struct usb_recovery){.first_ack = -1};
+        rx = ack = timeouts = 0;
+    } else if (recovery.attempts) {
+        int connected = before == USB_CONNECTED && after == USB_CONNECTED && !(events & 7);
+        int advanced = prior_ack != ((uint8_t *)link)[0x2e];
+        usb_recovery_progress(&recovery, connected, advanced, advanced ? monotonic_ms() : -1);
+    }
     if (after == USB_DETACHED || (events & 2) || (before == USB_CONNECTED && after != USB_CONNECTED))
         rgd_cancel();
     else if (after == USB_CONNECTED)
@@ -3203,11 +3233,11 @@ int iAP2LinkRunLoopRunOnce(void *loop, void *packet) {
 
     /* Only a fresh Connected -> Failed transition, never idle or unplug.
      * Bound repeated failures even if the peer briefly reconnects. */
-    if ((events & 7) || !usb_live(loop) || attempts >= 2 || !r_detach || !r_attach) {
-        if (CLUSTER_DIAG) usb_log(0, "rgd iap2 recovery skipped attempts=%u hooks=%d", attempts, !!r_detach && !!r_attach);
+    if ((events & 7) || !usb_live(loop) || recovery.attempts >= 2 || !r_detach || !r_attach) {
+        if (CLUSTER_DIAG) usb_log(0, "rgd iap2 recovery skipped attempts=%u hooks=%d", recovery.attempts, !!r_detach && !!r_attach);
         return rc;
     }
-    ++attempts;
+    ++recovery.attempts;
     if (r_rst) r_rst(link);
     if (!usb_live(loop) || fsm[3] != USB_FAILED) {
         if (CLUSTER_DIAG) usb_log(0, "recovery interrupted state=%u live=%d", fsm[3], usb_live(loop));
@@ -3216,7 +3246,7 @@ int iAP2LinkRunLoopRunOnce(void *loop, void *packet) {
     r_detach(link);
     if (fsm[3] == USB_DETACHED && usb_live(loop)) r_attach(link);
     if (CLUSTER_DIAG) usb_log(0, "recovery attempt=%u rst_called=%d state=%u live=%d",
-                              attempts, !!r_rst, fsm[3], usb_live(loop));
+                              recovery.attempts, !!r_rst, fsm[3], usb_live(loop));
     return rc;
 }
 
