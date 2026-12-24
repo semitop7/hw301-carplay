@@ -36,7 +36,7 @@ Each rebuild gets a new timestamp in `/clbuild.txt`. The stock APP version stays
 | image | marker | what |
 |---|---|---|
 | v1182 | `v1182-20261224113837` | Automatic USB transport selection for Stream 111. Paired sessions (including PSA NAC) use ChaCha20-Poly1305. Unpaired sessions keep AES-CTR. |
-| v1185 | `v1185-20261224173524` | Bluetooth reconnect retries, a two-packet USB iAP2 data limit and Route Guidance tracing (`build_dual.sh optA`). |
+| v1185 | `v1185-20261224210552` | Bluetooth reconnect retries, a two-packet USB iAP2 data limit and Route Guidance tracing (`build_dual.sh optA`). |
 | v1183 | `v1183-20261222182807` | Previous diagnostic build with optional H.264 capture |
 | v1180 | `v1180-20261129185611` | Upstream base, v1178 plus the battery bridge (iAP2 power 0xAE00-0xAE02, battery level and charging state only). Car-tested (reported 2026-12-03); first car pass 2026-11-29 as v1181. See FINDINGS "Battery bridge" |
 | v1181 | `v1181-20261129185623` | **same version as v1180** with upstream logging |
@@ -95,12 +95,21 @@ and reconnect to the dongle Wi-Fi. Verify the installed build with
 ## Diagnostics
 
 Both builds attempt USB iAP2 recovery on a Connected → Failed transition while
-the USB worker is active and Route Guidance is enabled. The dongle calls the native iAP2 RST helper when available, rechecks USB activity and restarts
-detection at most twice per attachment. Idle navigation does not trigger recovery.
-This recovery path still needs in-car validation.
+the USB worker is active and Route Guidance is enabled. The dongle calls the native
+RST helper when available, rechecks USB activity and restarts detection up to twice.
+The two attempts become available again after ACKs advance over at least 60 seconds
+of continuous connection. A gap longer than 60 seconds starts a new observation
+period. Idle navigation alone never triggers recovery.
 
-Use `optA` (v1185) to trace iAP2 Route Guidance. This build adds no timers or
-extra START requests. The normal replay on phone reconnect remains unchanged.
+The guidance and battery bridges require successful queuing of the phone Identify.
+If the phone queue refuses a cached Route Guidance START, the USB loop retries
+up to three times, on its first pass after delays of 1, 2 and 4 seconds.
+STOP, session changes and successful queuing cancel pending retries.
+Stream 111 closes the phone receiver after four seconds without progress on a
+partial header or an announced body. Idle time between frames is unrestricted.
+These recovery paths still need in-car validation.
+
+Use `optA` (v1185) to trace iAP2 Route Guidance.
 
 - `iap2.log` in the downloaded archive records state changes and recovery attempts.
   `deferred` counts early packet retries skipped during timeout scans. `blocked` counts
