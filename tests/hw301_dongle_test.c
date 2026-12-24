@@ -11,7 +11,7 @@ static int bind_test(int, const struct sockaddr *, socklen_t);
 #define STEP_DECRYPT    1
 #define CLUSTER_DIAG    0
 #define HW301_HOST_TEST 1
-#include "../dongle/hw301/work/src/cluster_dual.c"
+#include "../work/src/cluster_dual.c"
 #include "hw301_cf_stub.h"
 #undef pthread_create
 #undef pthread_detach
@@ -350,7 +350,7 @@ static void test_car_setup_recovery(void) {
         peer_family = fault == 5 ? AF_UNSPEC : AF_INET6;
         filtered = decode(resp);
         assert(!find_stream(filtered, 111) && !g_car_pending && !g_car_cid && !g_car_main_cid);
-        assert(!g_car_port && !g_car_addr_len && !g_hu_key_valid && car_needs_setup());
+        assert(!g_car_port && !g_car_addr_len && !g_hu_key_valid && car_needs_setup_for(0));
         t_release(filtered);
         t_release(out);
         peer_error = 0;
@@ -358,7 +358,8 @@ static void test_car_setup_recovery(void) {
         out = encode(req);
         new_cid = dict_cid(find_stream(out, 111));
         assert(new_cid && new_cid != old_cid);
-        assert(g_car_pending && !g_hu_key_valid && !car_needs_setup());
+        assert(g_car_pending && !g_hu_key_valid && !car_needs_setup_for(0));
+        assert(!car_needs_setup_for(442) && car_needs_setup_for(443));
         /* An old failed response cannot retire the replacement setup. */
         filtered = decode(resp);
         assert(g_car_pending && g_car_cid == new_cid);
@@ -366,8 +367,10 @@ static void test_car_setup_recovery(void) {
         set_i64(sd, "streamConnectionID", (int64_t)new_cid);
         set_i64(sd, "dataPort", 6200);
         filtered = decode(resp);
+        assert(!g_car_pending && !g_hu_key_valid && car_needs_setup_for(443));
         capture_car_key(key, iv);
-        assert(!g_car_pending && g_car_port == 6200 && g_hu_key_valid && !car_needs_setup());
+        assert(!g_car_pending && g_car_port == 6200 && g_hu_key_valid && !car_needs_setup_for(0));
+        assert(!car_needs_setup_for(443));
         t_release(filtered);
         t_release(out);
         t_release(resp);
@@ -1155,7 +1158,7 @@ static void test_regressions(void) {
     resp = stream_request(110, 500);
     set_i64(find_stream(resp, 110), "dataPort", 6030);
     filtered = decode(resp);
-    assert(find_stream(filtered, 110) && !g_car_pending && !g_car_cid && car_needs_setup());
+    assert(find_stream(filtered, 110) && !g_car_pending && !g_car_cid && car_needs_setup_for(0));
     t_release(filtered);
     t_release(resp);
     /* #33: same main_cid stays pending; new main_cid renegotiates while pending / keyless. */
