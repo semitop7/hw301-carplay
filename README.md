@@ -36,7 +36,7 @@ Each rebuild gets a new timestamp in `/clbuild.txt`. The stock APP version stays
 | image | marker | what |
 |---|---|---|
 | v1182 | `v1182-20261224113837` | Automatic USB transport selection for Stream 111. Paired sessions (including PSA NAC) use ChaCha20-Poly1305. Unpaired sessions keep AES-CTR. |
-| v1185 | `v1185-20261224172916` | Bluetooth reconnect retries, a two-packet USB iAP2 data limit and Route Guidance tracing (`build_dual.sh optA`). |
+| v1185 | `v1185-20261224173524` | Bluetooth reconnect retries, a two-packet USB iAP2 data limit and Route Guidance tracing (`build_dual.sh optA`). |
 | v1183 | `v1183-20261222182807` | Previous diagnostic build with optional H.264 capture |
 | v1180 | `v1180-20261129185611` | Upstream base, v1178 plus the battery bridge (iAP2 power 0xAE00-0xAE02, battery level and charging state only). Car-tested (reported 2026-12-03); first car pass 2026-11-29 as v1181. See FINDINGS "Battery bridge" |
 | v1181 | `v1181-20261129185623` | **same version as v1180** with upstream logging |
