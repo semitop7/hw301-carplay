@@ -67,7 +67,13 @@ Run from the repository root with Docker running, Python 3 and squashfs-tools
 
 The build uses `fw/v129/app.img` and checks the stock binaries with
 [check_native_abi.py](work/tools/check_native_abi.py) before packaging
-[cluster_dual.c](work/src/cluster_dual.c) as `libCoreUtils.so`.
+[cluster_dual.c](work/src/cluster_dual.c), [cluster_bt.c](work/src/cluster_bt.c),
+[cluster_iap2.c](work/src/cluster_iap2.c), [cluster_diag.c](work/src/cluster_diag.c) and
+[cluster_video.c](work/src/cluster_video.c)
+as a single `libCoreUtils.so`. [cluster.h](work/src/cluster.h) contains their private shared
+interfaces and build-time defaults. USB tracing is compiled only with `CLUSTER_DIAG` enabled.
+[build.sh](work/tools/build.sh) defines the module list for all targets.
+The build checks required exports before packaging and stops if a hook is missing.
 Building does not flash the adapter.
 
 ## Flash

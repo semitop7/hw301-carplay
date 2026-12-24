@@ -9,9 +9,15 @@ static int bind_test(int, const struct sockaddr *, socklen_t);
 #define bind            bind_test
 #define CLUSTER_STEP    3
 #define STEP_DECRYPT    1
+#ifndef CLUSTER_DIAG
 #define CLUSTER_DIAG    0
+#endif
 #define HW301_HOST_TEST 1
 #include "../work/src/cluster_dual.c"
+#include "../work/src/cluster_bt.c"
+#include "../work/src/cluster_iap2.c"
+#include "../work/src/cluster_diag.c"
+#include "../work/src/cluster_video.c"
 #include "hw301_cf_stub.h"
 #undef pthread_create
 #undef pthread_detach

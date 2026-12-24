@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build the HW301 dual-screen (Virtual Cockpit) image from cluster_dual.c.
+# Build the HW301 dual-screen (Virtual Cockpit) shim and link its modules into
+# one libCoreUtils.so, with cluster_dual.c as the primary source file.
 # No dongle shell needed: USB transport is selected per session.
 #
 #   build_dual.sh [target]          target = release | release-input | optA | optA-input

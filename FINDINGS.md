@@ -155,7 +155,7 @@ the phone (iAP over CarPlay, the dongle is the accessory) from fixed tables:
 | Phone Identify, 0x1d00 case | `_makeiAP2IdInfoMessage` 0x5ed9c writes parameters `00 01 02 03 04 05 06 07 08 09 0c 0d 10 11 12 14 16 18` (no 0x1E) with the fixed lists `CPSendIAP2MsgIds` (29 IDs) and `CPRecvIAP2MsgIds` (13), with no 0x52xx. Component IDs used: USB host 1, Bluetooth 2, vehicle information 3, wireless CarPlay 4. |
 | Start cache, `.rodata` 0x152014 | `{start, stop}` pairs (4154/4156, 4157/4159, 4170/4172, 10da/10dc, 4c00/4c02, 4c03/4c05, 5000/5002). `iap2_set_overcarplay_linksession` replays these starts to a new phone link (`rewrite start msg id`). |
 
-The bridge in `cluster_dual.c` wraps only libiAP2Link imports. That library is
+The bridge in `cluster_iap2.c` wraps only libiAP2Link imports. That library is
 loaded after the shim and is not `-Bsymbolic`; `iAP2LinkRunLoopCreateDevice`
 reaches `iAP2LinkRunLoopCreate` through its PLT.
 

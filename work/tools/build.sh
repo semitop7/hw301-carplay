@@ -11,7 +11,7 @@
 # Normally called by build_dual.sh, which sets the env below.
 #
 #   build.sh [stock=129] [code]   (default stock 129, code 1<stock>)
-#   env: WRAP_LIB, CHECK_SYM, CLUSTER_SRC, CLUSTER_CFLAGS
+#   env: WRAP_LIB, CHECK_SYM, CLUSTER_SRC, CLUSTER_SRCS, CLUSTER_CFLAGS
 #
 # Output: work/out/hw301_v<code>.tar  (+ app.img, appmd5sum.txt)
 # Flash with: work/tools/flash_local.py work/out/hw301_v<code>.tar --version <code>
@@ -40,11 +40,23 @@ ALPINE="alpine:3.20"
 WRAP="${WRAP_LIB:-libCoreUtils.so}"                 # which stock lib to wrap
 REAL="${WRAP%.so}Real.so"                           # e.g. libCoreUtilsReal.so
 MAINSYM="${CHECK_SYM:-AirPlayReceiverSessionSetup}"  # a symbol to sanity-check is exported
+PRIMARY_SRC="${CLUSTER_SRC:-cluster_dual.c}"
+DEFAULT_SRCS="$PRIMARY_SRC"
+if [ "$PRIMARY_SRC" = cluster_dual.c ]; then
+  DEFAULT_SRCS+=" cluster_bt.c cluster_iap2.c cluster_diag.c cluster_video.c"
+fi
+read -r -a SRC_NAMES <<< "${CLUSTER_SRCS:-$DEFAULT_SRCS}"
+SRC_FILES=()
+for src in "${SRC_NAMES[@]}"; do
+  test -f "work/src/$src" || { echo "no shim source work/src/$src"; exit 1; }
+  SRC_FILES+=("work/src/$src")
+done
+[ "${#SRC_FILES[@]}" -gt 0 ] || { echo "!! no shim source files configured" >&2; exit 1; }
 
 echo ">> 1. fresh-extract stock v${STOCK} rootfs -> $BUILD  (wrapping $WRAP)"
 rm -rf "$BUILD"; unsquashfs -d "$BUILD" "$STOCK_IMG" >/dev/null
 test -f "$BUILD/lib/$WRAP" || { echo "no $WRAP in stock image"; exit 1; }
-if [ "${CLUSTER_SRC:-cluster_dual.c}" = cluster_dual.c ]; then
+if [ "$PRIMARY_SRC" = cluster_dual.c ]; then
   python3 work/tools/check_native_abi.py "$BUILD"
 fi
 
@@ -73,17 +85,16 @@ BUILDID="v${CODE}-$(date +%Y%m%d%H%M%S)"
 test -d "$BUILD/web" && echo "$BUILDID" > "$BUILD/web/clbuild.txt"
 echo "   build marker: web/clbuild.txt = $BUILDID"
 
-echo ">> 2. build shim as $WRAP from src/${CLUSTER_SRC:-cluster_dual.c} (NEEDED $REAL)"
+echo ">> 2. build shim as $WRAP from ${SRC_NAMES[*]} (NEEDED $REAL)"
 mkdir -p "$OUT/stub"
-SRC="work/src/${CLUSTER_SRC:-cluster_dual.c}"       # resolved HERE (outer shell)
-test -f "$SRC" || { echo "no shim source $SRC"; exit 1; }
 ./work/tools/xcc.sh sh -c "
   set -e
   echo '' > /tmp/empty.c
   cc -shared -fPIC -o 'work/out/stub/$REAL' /tmp/empty.c
-  cc -shared -fPIC -Os -marm ${CLUSTER_CFLAGS:-} -o work/out/cluster_shim.so '$SRC' \
+  cc -shared -fPIC -Os -marm ${CLUSTER_CFLAGS:-} -o work/out/cluster_shim.so \"\$@\" \
      -Wl,-soname,'$WRAP' -Lwork/out/stub -Wl,--no-as-needed -l:'$REAL'
-  strip work/out/cluster_shim.so"
+  strip work/out/cluster_shim.so
+  sh work/tools/check_exports.sh work/out/cluster_shim.so '$PRIMARY_SRC' '$MAINSYM' ${CLUSTER_CFLAGS:-}" sh "${SRC_FILES[@]}"
 
 echo ">> 3. rename stock real lib $WRAP -> $REAL + set a DISTINCT soname"
 cp "$BUILD/lib/$WRAP" "$BUILD/lib/$REAL"
@@ -98,8 +109,7 @@ echo ">> 5. sanity-check the modified libs in the build tree"
 docker run --rm -v "$here":/src -w /src "$ALPINE" sh -c "
   apk add --no-cache binutils >/dev/null 2>&1
   echo '   $WRAP (shim):';   readelf -d '$BUILD/lib/$WRAP' | awk '/SONAME|NEEDED/{print \"      \"\$0}'
-  echo '   $REAL (real):';   readelf -d '$BUILD/lib/$REAL' | awk '/SONAME/{print \"      \"\$0}'
-  echo '   shim exports $MAINSYM:'; readelf -W --dyn-syms '$BUILD/lib/$WRAP' | awk '/$MAINSYM/ && /FUNC/ && !/UND/{print \"      \"\$0}'"
+  echo '   $REAL (real):';   readelf -d '$BUILD/lib/$REAL' | awk '/SONAME/{print \"      \"\$0}'"
 
 echo ">> 5b. every symbol the shim imports must resolve on the dongle (else CPAAProxyEx won't start)"
 docker run --rm -v "$here":/src -w /src "$ALPINE" sh work/tools/check_imports.sh "$BUILD" "$WRAP"
