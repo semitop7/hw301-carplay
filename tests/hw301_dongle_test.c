@@ -1113,30 +1113,30 @@ static void test_rgd_retry(void) {
     int base = sent_calls;
     rgd_car_route(RGD_START, m, n);
     for (int i = 0; i < 3; i++) {
-        int64_t due = g_rgd.retry_due;
-        assert(g_rgd.retry_link == phone_link_var);
+        int64_t due = g_rgd.retry.due;
+        assert(g_rgd.retry.link == phone_link_var);
         rgd_retry(due - 1);
         assert(sent_calls == base + 1 + i);
         rgd_retry(due);
     }
     rgd_retry(INT64_MAX);
-    assert(sent_calls == base + 4 && !g_rgd.retry_link);
+    assert(sent_calls == base + 4 && !g_rgd.retry.link);
     rgd_replay_start();
-    assert(g_rgd.retry_link);
+    assert(g_rgd.retry.link);
     queue_rc = 1;
     rgd_retry(INT64_MAX);
-    assert(!g_rgd.retry_link && sent_calls == base + 6);
+    assert(!g_rgd.retry.link && sent_calls == base + 6);
     queue_rc = 0;
     rgd_car_route(RGD_START, m, n);
     phone_link_var = NULL;
     rgd_retry(INT64_MAX);
-    assert(!g_rgd.retry_link && sent_calls == base + 7);
+    assert(!g_rgd.retry.link && sent_calls == base + 7);
     phone_link_var = &fake_link;
     rgd_car_route(RGD_START, m, n);
     n = msg(m, RGD_STOP, NULL, 0);
     rgd_car_route(RGD_STOP, m, n);
     rgd_retry(INT64_MAX);
-    assert(!g_rgd.retry_link && !g_rgd.start_len && sent_calls == base + 9);
+    assert(!g_rgd.retry.link && !g_rgd.start_len && sent_calls == base + 9);
     queue_rc = 1;
     phone_link_var = NULL;
     g_rgd.phone_ok = 0;
