@@ -3169,13 +3169,18 @@ int iAP2LinkQueueSendData(void *link, const uint8_t *data, uint32_t len, uint8_t
         comp_len = g_rgd.off ? 0 : g_rgd.comp_len;
         power = !g_pwr.off;
         n = bridge_patch_identify(data, len, g_rgd.comp, comp_len, power, out, sizeof out);
-        g_rgd.phone_ok = n != 0 && comp_len >= 4;
-        g_pwr.phone_ok = n != 0 && power;
+        g_rgd.phone_ok = g_pwr.phone_ok = 0;
         pthread_mutex_unlock(&g_rgd_lock);
         if (n) {
             dlog("rgd phone Identify%s%s %u -> %u bytes", comp_len >= 4 ? " +route guidance" : "",
                  power ? " +battery" : "", (unsigned)len, (unsigned)n);
-            return r_queue_send(link, out, (uint32_t)n, session, ctx, done);
+            int rc = r_queue_send(link, out, (uint32_t)n, session, ctx, done);
+            pthread_mutex_lock(&g_rgd_lock);
+            g_rgd.phone_ok = rc == 1 && comp_len >= 4 && !g_rgd.off;
+            g_pwr.phone_ok = rc == 1 && power && !g_pwr.off;
+            pthread_mutex_unlock(&g_rgd_lock);
+            if (CLUSTER_DIAG && rc != 1) dlog("rgd Identify queue failed rc=%d", rc);
+            return rc;
         }
         dlog("rgd phone Identify unchanged (%s)", g_rgd.off && g_pwr.off ? "bridge off"
                                                   : comp_len || power    ? "unexpected layout"

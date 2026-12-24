@@ -942,6 +942,7 @@ static int fake_link;
 static uint8_t car_msg[1024];
 static size_t car_len;
 static int car_calls, car_stock, phone_stock;
+static int queue_rc = 1;
 static int queue_send(void *l, const uint8_t *d, uint32_t n, uint8_t s, void *c, void *done) {
     (void)l;
     (void)c;
@@ -951,7 +952,7 @@ static int queue_send(void *l, const uint8_t *d, uint32_t n, uint8_t s, void *c,
     sent_len = n;
     sent_session = s;
     ++sent_calls;
-    return 1;
+    return queue_rc;
 }
 static void to_car(const uint8_t *d, uint32_t n, int flag) {
     assert(!flag && n <= sizeof car_msg);
@@ -1000,8 +1001,14 @@ static void test_rgd_bridge(void) {
     n = msg(m, RGD_START, p, param(p, 0, start_body, 3));
     rgd_car_ready(NULL, m, (uint32_t)n, 1);
     assert(!sent_calls && g_rgd.start_len == n && car_stock == 2);
-    /* phone identifies: the stock Identify leaves with the component */
+    /* A rejected Identify cannot enable either bridge. */
     n = msg(m, IAP_ID_START, NULL, 0);
+    queue_rc = 0;
+    rgd_phone_ready(NULL, m, (uint32_t)n, 1);
+    assert(sent_calls == 1 && !g_rgd.phone_ok && !g_pwr.phone_ok);
+    queue_rc = 1;
+    sent_calls = 0;
+    /* phone identifies: the stock Identify leaves with the component */
     rgd_phone_ready(NULL, m, (uint32_t)n, 1);
     assert(sent_calls == 1 && iap_param(sent_msg, sent_len, ID_RGD_COMPONENT, &cn) && g_rgd.phone_ok && !t_rgd_phone);
     /* stock attaches the phone link: the start is replayed on the control session */
