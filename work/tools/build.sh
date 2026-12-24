@@ -48,6 +48,24 @@ if [ "${CLUSTER_SRC:-cluster_dual.c}" = cluster_dual.c ]; then
   python3 work/tools/check_native_abi.py "$BUILD"
 fi
 
+# Only optA exposes the local download action alongside the vendor report form.
+if [ "${HW301_TARGET:-}" = optA ]; then
+  python3 - "$BUILD/web" <<'PYWEB'
+from pathlib import Path
+import sys
+
+for suffix, label in [("_en", "Download logs"), ("", "下载日志")]:
+    page = Path(sys.argv[1]) / f"index_cptowlcp{suffix}.html"
+    html = page.read_bytes()
+    marker = b'<a class="weui-cell  weui-cell_access" href="javascript:showUploadPage();">'
+    if html.count(marker) != 1 or b"function downloadlogs()" not in html:
+        raise SystemExit(f"Unexpected log controls in {page}")
+    button = ('<a class="weui-cell weui-cell_access" href="javascript:downloadlogs();">'
+              f'<div class="weui-cell__bd">{label}</div><div class="weui-cell__ft"></div></a>')
+    page.write_bytes(html.replace(marker, button.encode() + b"\r\n" + marker))
+PYWEB
+fi
+
 # build marker served by the dongle's web server (web files live in the app
 # partition). Lets us verify the flash actually landed, independent of the shim:
 #   curl http://192.168.5.1/clbuild.txt

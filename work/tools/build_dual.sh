@@ -7,7 +7,7 @@
 #
 #   release        -> hw301_v1182.tar  automatic paired or legacy USB
 #   release-input  -> hw301_v1174.tar  Input ChaCha key diagnostic
-#   optA           -> hw301_v1183.tar  same as release + logging
+#   optA           -> hw301_v1185.tar  logging + Route Guidance trace
 #   optA-input     -> hw301_v1175.tar  logging + Input key diagnostic
 #
 # The codes below are the only place an image version is set: scripts/build_hw301_release.sh
@@ -34,10 +34,11 @@ build_step() {
 print_code=0
 if [ "${1:-}" = --code ]; then print_code=1; shift; fi
 
-case "${1:-release}" in
+export HW301_TARGET="${1:-release}"
+case "$HW301_TARGET" in
   release)       code=1182 extra="-DCLUSTER_DIAG=0" ;;
   release-input) code=1174 extra="-DCLUSTER_DIAG=0 -DCLUSTER_KEY_INPUT=1" ;;
-  optA)          code=1183 extra="" ;;
+  optA)          code=1185 extra="" ;;
   optA-input)    code=1175 extra="-DCLUSTER_KEY_INPUT=1" ;;
   *) usage ;;
 esac

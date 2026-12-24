@@ -2454,7 +2454,11 @@ static size_t bridge_patch_identify(const uint8_t *m, size_t n, const uint8_t *c
 static int rgd_send_phone(const uint8_t *m, size_t n) {
     void *link = r_cp_link ? *r_cp_link : NULL;
     if (!link || !r_queue_send) return 0;
-    r_queue_send(link, m, (uint32_t)n, *r_cp_ctrl, NULL, NULL);
+    int rc = r_queue_send(link, m, (uint32_t)n, *r_cp_ctrl, NULL, NULL);
+    if (CLUSTER_DIAG) {
+        unsigned id = iap_msg_id(m, (uint32_t)n);
+        if (id == RGD_START || id == RGD_STOP) dlog("rgd queue id=%04x rc=%d", id, rc);
+    }
     return 1;
 }
 
@@ -2486,6 +2490,8 @@ static void rgd_car_route(unsigned id, const uint8_t *m, uint32_t n) {
         g_rgd.start_len = n;
     }
     send = g_rgd.phone_ok && !g_rgd.off;
+    if (CLUSTER_DIAG)
+        dlog("rgd car rx=%04x ready=%d off=%d cached=%u", id, g_rgd.phone_ok, g_rgd.off, (unsigned)g_rgd.start_len);
     pthread_mutex_unlock(&g_rgd_lock);
     send = send && rgd_send_phone(m, n);
     dlog("rgd car 0x%04x %s", id, send ? "to phone" : "kept for the phone");
@@ -2498,7 +2504,25 @@ static void rgd_replay_start(void) {
     n = g_rgd.phone_ok && !g_rgd.off ? g_rgd.start_len : 0;
     memcpy(m, g_rgd.start, n);
     pthread_mutex_unlock(&g_rgd_lock);
+    if (CLUSTER_DIAG) dlog("rgd phone link up replay_len=%u", (unsigned)n);
     if (n && rgd_send_phone(m, n)) dlog("rgd car 0x%04x replayed to the new phone link", RGD_START);
+}
+
+/* Trace only numeric guidance fields. Missing state and distance use -1 and "-" respectively. */
+static void nav_sample(const uint8_t *m, unsigned len, int seq);
+
+static void rgd_trace_rx(const uint8_t *m, uint32_t n, unsigned id, int off) {
+    nav_sample(m, n, -1);
+    char dist[12] = "-";
+    int state = -1;
+    if (id == RGD_UPDATE) {
+        size_t len;
+        const uint8_t *p = iap_param(m, n, 1, &len);
+        if (p && len >= 5) state = p[4];
+        p = iap_param(m, n, 10, &len);
+        if (p && len >= 8) snprintf(dist, sizeof dist, "%u", (be16(p + 4) << 16) | be16(p + 6));
+    }
+    dlog("rgd rx=%04x len=%u state=%d dist=%s off=%d", id, (unsigned)n, state, dist, off);
 }
 
 static void rgd_to_car(const uint8_t *m, uint32_t n, unsigned id) {
@@ -2507,8 +2531,10 @@ static void rgd_to_car(const uint8_t *m, uint32_t n, unsigned id) {
     pthread_mutex_lock(&g_rgd_lock);
     off = g_rgd.off;
     pthread_mutex_unlock(&g_rgd_lock);
+    if (CLUSTER_DIAG) rgd_trace_rx(m, n, id, off);
     if (off) return;
     r_to_car(m, n, 0);
+    if (CLUSTER_DIAG) dlog("rgd usb return id=%04x count=%u", id, g_rgd.to_car + 1);
     ++g_rgd.to_car;
     if (!(g_rgd.logged & bit) || g_rgd.to_car % RGD_LOG_EVERY == 0) {
         g_rgd.logged |= bit;
@@ -2631,7 +2657,10 @@ static void rgd_phone_update(const uint8_t *d, uint32_t n, uint8_t session) {
     while (n > 0) {
         if (g_rgd.rx_want) {
             uint32_t take;
-            if (session != g_rgd.rx_session) return;
+            if (session != g_rgd.rx_session) {
+                if (CLUSTER_DIAG) dlog("rgd partial waiting session=%u got=%u", g_rgd.rx_session, session);
+                return;
+            }
             take = g_rgd.rx_want - g_rgd.rx_have;
             if (take > n) take = n;
             memcpy(g_rgd.rx + g_rgd.rx_have, d, take);
@@ -2656,6 +2685,8 @@ static void rgd_phone_update(const uint8_t *d, uint32_t n, uint8_t session) {
                 continue;
             }
             if (!mine) return;
+            if (CLUSTER_DIAG && id != PWR_UPDATE)
+                dlog("rgd partial id=%04x have=%u want=%u", id, (unsigned)n, want);
             memcpy(g_rgd.rx, d, n);
             g_rgd.rx_have = n;
             g_rgd.rx_want = want;
@@ -2682,6 +2713,7 @@ static int rgd_phone_ready(void *link, uint8_t *data, uint32_t len, uint8_t sess
     void *before = r_cp_link ? *r_cp_link : NULL;
     int rc;
     if (id == IAP_ID_START) {
+        if (CLUSTER_DIAG) dlog("rgd phone Identify start");
         pthread_mutex_lock(&g_rgd_lock);
         g_rgd.phone_ok = g_pwr.phone_ok = 0;
         g_rgd.logged = 0;
@@ -2718,7 +2750,195 @@ void *iAP2LinkRunLoopCreate(int type, void *ctx, void *syn, void *send, void *se
                             void *connected, void *detect, int validate, int max_packets, void *buf);
 int iAP2LinkQueueSendData(void *link, const uint8_t *data, uint32_t len, uint8_t session, void *ctx, void *done);
 
+/* v129 offsets pinned by check_native_abi.py. Only the USB loop owner
+ * drives the FSM. Never keep a packet past the native RunOnce call. */
+enum { USB_DETACHED = 1, USB_CONNECTED = 5, USB_FAILED = 7 };
+static void *usb_loop, *usb_link;
+static int (*r_run_once)(void *, void *);
+static void (*r_detach)(void *), (*r_attach)(void *), (*r_rst)(void *);
+
+static void *iap_ptr(void *base, unsigned offset) {
+    void *p;
+    memcpy(&p, (uint8_t *)base + offset, sizeof p);
+    return p;
+}
+
+/* Keep the last USB headers in RAM. The stock /getlogs includes /tmp/logs. */
+static unsigned (*usb_ms)(void);
+static int (*usb_send)(void *, void *);
+enum { USB_DATA_LIMIT = 2 };
+static struct { unsigned ms, flags, seq, ack, retry, id, len; int written; char dir; } history[48];
+static unsigned packets, last_ack_ms, eaks, retries, tx_bytes, tx_errors;
+static unsigned reads, read_bytes, last_read_ms;
+
+#if CLUSTER_DIAG
+/* v129 calls libusb directly. Count successful USB reads before iAP2 parsing.
+ * The native read error path logs "Error when reading from usb" in app.log. */
+static pthread_once_t reader_once = PTHREAD_ONCE_INIT;
+static void (*reader_append)(void *, void *, int);
+static uintptr_t usb_read_site;
+static unsigned (*reader_ms)(void);
+void usb_append(void *, void *, int) __asm__("_ZN12ReaderBuffer11appendDatasEPvi");
+
+static void reader_bind(void) {
+    *(void **)&reader_append = next_hook("_ZN12ReaderBuffer11appendDatasEPvi", (uintptr_t)usb_append);
+    *(void **)&reader_ms = next_sym("iAP2TimeGetCurTimeMs");
+    uintptr_t ref = (uintptr_t)next_sym("iap2_dev_recv_data");
+    if (ref) usb_read_site = ref - (0x3ee7c - 0x3b8b8);
+}
+
+void usb_append(void *reader, void *data, int len) {
+    pthread_once(&reader_once, reader_bind);
+    if (len > 0 && usb_read_site && (uintptr_t)__builtin_return_address(0) == usb_read_site) {
+        __atomic_add_fetch(&reads, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&read_bytes, len, __ATOMIC_RELAXED);
+        if (reader_ms) __atomic_store_n(&last_read_ms, reader_ms(), __ATOMIC_RELAXED);
+    }
+    if (reader_append) reader_append(reader, data, len);
+}
+#endif
+
+static void usb_record(uint8_t *packet, char dir) {
+    uint8_t *h = iap_ptr(packet, 0x20);
+    if (!h) return;
+    uint16_t len;
+    memcpy(&len, packet + 0x18, sizeof len);
+    unsigned ms = usb_ms ? usb_ms() : 0, retry = dir == 'T' ? packet[0x1c] : 0;
+    unsigned id = len >= 16 ? iap_msg_id(h + 9, len - 10) : 0;
+    if (dir == 'R' && (h[4] & 0x40)) last_ack_ms = ms;
+    if (dir == 'R' && (h[4] & 0x20)) ++eaks;
+    if (retry) ++retries;
+    history[packets++ % 48] = (__typeof__(history[0])){ms, h[4], h[5], h[6], retry, id, len, 0, dir};
+    if (dir == 'T' && !retry && (id == RGD_UPDATE || id == RGD_MANEUVER))
+        nav_sample(h + 9, len - 10, h[5]);
+}
+
+static int usb_trace_send(void *link, void *packet) {
+    unsigned i = packets;
+    if (packet) usb_record(packet, 'T');
+    int rc = usb_send(link, packet);
+    if (packets != i) {
+        history[i % 48].written = rc;
+        if (rc > 0) tx_bytes += rc;
+        if (rc != (int)history[i % 48].len) ++tx_errors;
+    }
+    return rc;
+}
+
+static void usb_log(int dump, const char *fmt, ...) {
+    static unsigned lines;
+    if (!CLUSTER_DIAG || __atomic_load_n(&lines, __ATOMIC_RELAXED) >= 512) return;
+    int fd = open("/tmp/logs/iap2.log", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) { dlog("rgd iap2 log open failed"); return; }
+    char msg[384], buf[6144];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof msg, fmt, ap);
+    va_end(ap);
+    int n = snprintf(buf, sizeof buf, "%u %s\n", usb_ms ? usb_ms() : 0, msg);
+    if (dump) {
+        for (unsigned i = packets > 48 ? packets - 48 : 0; i < packets && n > 0 && n < 6000; ++i) {
+            const __typeof__(history[0]) *h = &history[i % 48];
+            n += snprintf(buf + n, sizeof buf - n, "%u %c flags=%02x seq=%u ack=%u retry=%u id=%04x len=%u written=%d\n",
+                          h->ms, h->dir, h->flags, h->seq, h->ack, h->retry, h->id, h->len, h->written);
+        }
+    }
+    if (n > 0 && n < (int)sizeof buf && write(fd, buf, n) == n) __atomic_add_fetch(&lines, 1, __ATOMIC_RELAXED);
+    close(fd);
+}
+
+/* Compare the first messages in both directions without saving route text. */
+static void nav_sample(const uint8_t *m, unsigned len, int seq) {
+    static unsigned samples[2];
+    unsigned id = iap_msg_id(m, len);
+    if (!CLUSTER_DIAG || (id != RGD_UPDATE && id != RGD_MANEUVER) ||
+        __atomic_fetch_add(&samples[seq >= 0], 1, __ATOMIC_RELAXED) >= 24) return;
+    unsigned sum = 2166136261u, off = 6;
+    for (unsigned i = 0; i < len; ++i) sum = (sum ^ m[i]) * 16777619u;
+    char fields[144] = "";
+    int used = 0, param0 = -1;
+    while (off + 4 <= len) {
+        unsigned n = be16(m + off), key = be16(m + off + 2);
+        if (n < 4 || n > len - off) break;
+        if (!key && n == 6) param0 = be16(m + off + 4);
+        if (used >= 0 && used < (int)sizeof fields)
+            used += snprintf(fields + used, sizeof fields - used, "%u:%u ", key, n);
+        off += n;
+    }
+    usb_log(0, "nav %s seq=%d id=%04x len=%u sum=%08x p0=%d valid=%d fields=%s",
+            seq < 0 ? "phone" : "usb", seq, id, len, sum, param0, off == len, fields);
+}
+
+static unsigned usb_inflight(const uint8_t *l) {
+    return (l[0x3c] & 6) == 6 ? (uint8_t)(l[0x2f] - l[0x2e]) : 0;
+}
+
+static unsigned usb_events(uint8_t *loop) {
+    return __atomic_load_n((uint32_t *)(loop + 0x14), __ATOMIC_RELAXED);
+}
+
+static int usb_live(uint8_t *loop) {
+    uint8_t *proxy = iap_ptr(loop, 8);
+    return !loop[0x18] && !(usb_events(loop) & 7) && proxy && proxy[9] && iap_ptr(proxy, 0x14) == loop;
+}
+
+static __thread uint8_t *t_usb_link;
+static void *(*r_packet_at)(void *, unsigned);
+static int (*r_window)(void *);
+static uintptr_t resend_lookup;
+static unsigned deferred, blocked;
+
+static void rgd_bind(void);
+
+/* v129 ResendData calls PacketForIndex at 0xbc08 and skips NULL entries.
+ * Hide young data only from that scan, never from ACK cleanup or EAK. */
+void *iAP2LinkPacketForIndex(void *list, unsigned index) {
+    pthread_once(&g_rgd_once, rgd_bind);
+    uint8_t *packet = r_packet_at ? r_packet_at(list, index) : NULL;
+    if (!packet || !t_usb_link || (uintptr_t)__builtin_return_address(0) != resend_lookup ||
+        list != iap_ptr(t_usb_link, 0x54) || !usb_ms) return packet;
+
+    uint32_t sent;
+    uint16_t timeout, len;
+    memcpy(&len, packet + 0x18, sizeof len);
+    if (len <= 9) return packet;  /* stock removes ACK-only entries */
+    memcpy(&sent, packet + 0x14, sizeof sent);
+    memcpy(&timeout, t_usb_link + 0xc2, sizeof timeout);
+    uint32_t now = usb_ms();
+    if (now - sent < timeout) {
+        if (CLUSTER_DIAG) ++deferred;
+        return NULL;
+    }
+    /* At wrap, v129's second comparison (now + timeout < sent) can
+     * reject even an expired packet. SendPacket stamps it again. */
+    if (now + timeout < sent) memset(packet + 0x14, 0, sizeof sent);
+    return packet;
+}
+
+/* Gate data before the stock sender removes it from the output queue.
+ * The peer window can exceed the locally allocated pending list. */
+int iAP2LinkSendWindowAvailable(void *link) {
+    pthread_once(&g_rgd_once, rgd_bind);
+    if (!r_window || !r_window(link)) return 0;
+    if (!t_usb_link || link != t_usb_link) return 1;
+    uint8_t *pending = iap_ptr(link, 0x54);
+    if (pending && pending[0] < pending[1] && usb_inflight(link) < USB_DATA_LIMIT) return 1;
+    if (CLUSTER_DIAG) ++blocked;
+    return 0;
+}
+
+int iAP2LinkRunLoopRunOnce(void *loop, void *packet);
+
 static void rgd_bind(void) {
+    *(void **)&r_run_once = next_hook("iAP2LinkRunLoopRunOnce", (uintptr_t)iAP2LinkRunLoopRunOnce);
+    *(void **)&r_detach = next_sym("iAP2LinkDetached");
+    *(void **)&r_rst = next_sym("iAP2LinkSendRST");
+    *(void **)&usb_ms = next_sym("iAP2TimeGetCurTimeMs");
+    *(void **)&r_packet_at = next_hook("iAP2LinkPacketForIndex", (uintptr_t)iAP2LinkPacketForIndex);
+    *(void **)&r_window = next_hook("iAP2LinkSendWindowAvailable", (uintptr_t)iAP2LinkSendWindowAvailable);
+    resend_lookup = (uintptr_t)next_sym("iAP2LinkActionResendData");
+    if (resend_lookup) resend_lookup += 0xbc0c - 0xbb44;
+    *(void **)&r_attach = next_sym("iAP2LinkAttached");
     *(void **)&r_rl_create = next_hook("iAP2LinkRunLoopCreate", (uintptr_t)iAP2LinkRunLoopCreate);
     *(void **)&r_queue_send = next_hook("iAP2LinkQueueSendData", (uintptr_t)iAP2LinkQueueSendData);
     *(void **)&r_car_ready = dlsym_plain(RTLD_DEFAULT, "iap2_dev_recv_data");
@@ -2736,6 +2956,71 @@ static void rgd_bind(void) {
          g_pwr.off ? "off" : "on", r_rl_create != 0, r_queue_send != 0, r_car_ready != 0, r_phone_ready != 0);
 }
 
+int iAP2LinkRunLoopRunOnce(void *loop, void *packet) {
+    static unsigned attempts, rx, ack, timeouts;
+    pthread_once(&g_rgd_once, rgd_bind);
+    if (!r_run_once) return 0;
+    if (!loop || loop != __atomic_load_n(&usb_loop, __ATOMIC_ACQUIRE)) return r_run_once(loop, packet);
+    void *link = iap_ptr(loop, 12);
+    uint32_t *fsm = link ? iap_ptr(link, 8) : NULL;
+    if (!fsm || link != __atomic_load_n(&usb_link, __ATOMIC_RELAXED)) return r_run_once(loop, packet);
+
+    unsigned before = fsm[3], events = usb_events(loop);
+    if (CLUSTER_DIAG) {
+        if (!before || (events & 1)) packets = last_ack_ms = eaks = retries = deferred = blocked = 0;
+        if (events & 16) ++timeouts;
+        if (packet && before == USB_CONNECTED && ((uint8_t *)packet)[0x1e] < 12) {
+            uint8_t *header = iap_ptr(packet, 0x20);
+            if (header && (header[4] & 0x40)) ack = header[6];
+            usb_record(packet, 'R');
+            ++rx;
+        }
+    }
+    unsigned prev_deferred = deferred, prev_blocked = blocked;
+    uint8_t *saved = t_usb_link;
+    t_usb_link = before == USB_CONNECTED ? link : NULL;
+    int rc = r_run_once(loop, packet);
+    t_usb_link = saved;
+    unsigned after = fsm[3];
+    if (CLUSTER_DIAG && (before != after || (events & 16)))
+        dlog("rgd iap2 state=%u->%u events=%x rx=%u last_ack=%u ack_timers=%u live=%d",
+             before, after, events, rx, ack, timeouts, usb_live(loop));
+    if (CLUSTER_DIAG && (before != after || ((events & 16) && (timeouts <= 3 || !(timeouts % 128))) ||
+                         (!prev_deferred && deferred) || (!prev_blocked && blocked))) {
+        uint8_t *l = link, *pending = iap_ptr(link, 0x54);
+        uint16_t timeout;
+        memcpy(&timeout, l + 0xc2, sizeof timeout);
+        usb_log(0, "io reads=%u read_bytes=%u last_read_ms=%u rx_packets=%u tx_bytes=%u tx_errors=%u",
+                __atomic_load_n(&reads, __ATOMIC_RELAXED), __atomic_load_n(&read_bytes, __ATOMIC_RELAXED),
+                __atomic_load_n(&last_read_ms, __ATOMIC_RELAXED), rx, tx_bytes, tx_errors);
+        usb_log(after == USB_FAILED, "state=%u->%u events=%x live=%d rx_window=%u tx_window=%u max_retry=%u timeout_ms=%u "
+                "pending=%u capacity=%u inflight=%u limit=%u deferred=%u blocked=%u timers=%u retries=%u eak=%u ack=%u last_ack_ms=%u",
+                before, after, events, usb_live(loop), l[0xbd], l[0xc7], l[0xbe], timeout,
+                pending ? pending[0] : 0, pending ? pending[1] : 0, usb_inflight(l), USB_DATA_LIMIT, deferred, blocked,
+                timeouts, retries, eaks, ack, last_ack_ms);
+    }
+    if (!before || after == USB_DETACHED || (events & 2)) attempts = rx = ack = timeouts = 0;
+    if (before != USB_CONNECTED || after != USB_FAILED) return rc;
+
+    /* Only a fresh Connected -> Failed transition, never idle or unplug.
+     * Bound repeated failures even if the peer briefly reconnects. */
+    if ((events & 7) || !usb_live(loop) || attempts >= 2 || !r_detach || !r_attach) {
+        if (CLUSTER_DIAG) usb_log(0, "rgd iap2 recovery skipped attempts=%u hooks=%d", attempts, !!r_detach && !!r_attach);
+        return rc;
+    }
+    ++attempts;
+    if (r_rst) r_rst(link);
+    if (!usb_live(loop) || fsm[3] != USB_FAILED) {
+        if (CLUSTER_DIAG) usb_log(0, "recovery interrupted state=%u live=%d", fsm[3], usb_live(loop));
+        return rc;
+    }
+    r_detach(link);
+    if (fsm[3] == USB_DETACHED && usb_live(loop)) r_attach(link);
+    if (CLUSTER_DIAG) usb_log(0, "recovery attempt=%u rst_called=%d state=%u live=%d",
+                              attempts, !!r_rst, fsm[3], usb_live(loop));
+    return rc;
+}
+
 void *iAP2LinkRunLoopCreate(int type, void *ctx, void *syn, void *send, void *send2, iap_ready_fn ready,
                             void *connected, void *detect, int validate, int max_packets, void *buf) {
     int on;
@@ -2746,7 +3031,17 @@ void *iAP2LinkRunLoopCreate(int type, void *ctx, void *syn, void *send, void *se
         ready = rgd_car_ready;
     else if (on && ready && ready == r_phone_ready)
         ready = rgd_phone_ready;
-    return r_rl_create(type, ctx, syn, send, send2, ready, connected, detect, validate, max_packets, buf);
+    if (CLUSTER_DIAG && type == 1 && ready == rgd_car_ready && !g_rgd.off && send) {
+        usb_send = send;
+        send = usb_trace_send;
+    }
+    void *loop = r_rl_create(type, ctx, syn, send, send2, ready, connected, detect, validate, max_packets, buf);
+    if (loop && type == 1 && ready == rgd_car_ready && !g_rgd.off) {
+        __atomic_store_n(&usb_link, iap_ptr(loop, 12), __ATOMIC_RELAXED);
+        __atomic_store_n(&usb_loop, loop, __ATOMIC_RELEASE);
+        if (CLUSTER_DIAG) dlog("rgd iap2 usb hooks run=%d detach=%d attach=%d", !!r_run_once, !!r_detach, !!r_attach);
+    }
+    return loop;
 }
 
 int iAP2LinkQueueSendData(void *link, const uint8_t *data, uint32_t len, uint8_t session, void *ctx, void *done) {
@@ -2772,7 +3067,12 @@ int iAP2LinkQueueSendData(void *link, const uint8_t *data, uint32_t len, uint8_t
                                                   : comp_len || power    ? "unexpected layout"
                                                                          : "no car component");
     }
-    return r_queue_send(link, data, len, session, ctx, done);
+    int usb = CLUSTER_DIAG && link && link == __atomic_load_n(&usb_link, __ATOMIC_RELAXED);
+    unsigned id = usb ? iap_msg_id(data, len) : 0;
+    int rc = r_queue_send(link, data, len, session, ctx, done);
+    if (usb && (!rc || (id >= RGD_START && id <= RGD_LANE)))
+        dlog("rgd iap2 usb queue id=%04x len=%u rc=%d", id, len, rc);
+    return rc;
 }
 
 __attribute__((constructor)) static void init(void) {
