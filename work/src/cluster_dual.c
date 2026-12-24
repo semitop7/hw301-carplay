@@ -185,6 +185,7 @@ static uint8_t g_car_master[16];
 static int g_car_pending;
 static void car_reset(int forget_display);
 static void car_reset_stream(void);
+static void rgd_cancel(void);
 static int car_needs_setup_for(uint64_t main_cid);
 static void capture_car_command(CFRef request);
 static void service_car_commands(void *session, unsigned gen);
@@ -2348,6 +2349,7 @@ void AirPlayReceiverSessionTearDown(void *session, CFRef request, OSStatus reaso
         return;
     }
     full = !streams_of(request) || cf_array_count(streams_of(request)) == 0;
+    if (full) rgd_cancel();
     if (full || find_stream(request, TYPE_CLUSTER)) {
         pthread_mutex_lock(&g_lock);
         ++g_rx_gen;
@@ -2447,6 +2449,9 @@ static struct {
     size_t comp_len;
     uint8_t start[RGD_START_CAP];                /* car's last 0x5200, replayed to a new phone link */
     size_t start_len;
+    unsigned start_gen, retries;
+    void *retry_link;
+    int64_t retry_due;
     int phone_ok;                                /* the current phone Identify carried the component */
     unsigned logged, to_car;
     /* Phone updates can span link packets. Only the phone callback (one stock
@@ -2565,8 +2570,7 @@ static size_t bridge_patch_identify(const uint8_t *m, size_t n, const uint8_t *c
     return o;
 }
 
-static int rgd_send_phone(const uint8_t *m, size_t n) {
-    void *link = r_cp_link ? *r_cp_link : NULL;
+static int rgd_queue(void *link, const uint8_t *m, size_t n) {
     if (!link || !r_queue_send) return 0;
     int rc = r_queue_send(link, m, (uint32_t)n, *r_cp_ctrl, NULL, NULL);
     if (CLUSTER_DIAG) {
@@ -2576,6 +2580,59 @@ static int rgd_send_phone(const uint8_t *m, size_t n) {
     return rc == 1;
 }
 
+static int rgd_send_phone(const uint8_t *m, size_t n) {
+    return rgd_queue(r_cp_link ? *r_cp_link : NULL, m, n);
+}
+
+/* Caller holds g_rgd_lock. Invalidate even a send still inside the native queue. */
+static void rgd_cancel_locked(void) {
+    ++g_rgd.start_gen;
+    g_rgd.retry_link = NULL;
+    g_rgd.retries = 0;
+}
+
+static void rgd_cancel(void) {
+    pthread_mutex_lock(&g_rgd_lock);
+    rgd_cancel_locked();
+    pthread_mutex_unlock(&g_rgd_lock);
+}
+
+static int rgd_start(void *link, const uint8_t *m, size_t n, unsigned gen) {
+    if (!link || !r_queue_send || !r_cp_link || *r_cp_link != link) return 0;
+    int ok = rgd_queue(link, m, n);
+    if (!ok) {
+        int64_t now = monotonic_ms();
+        pthread_mutex_lock(&g_rgd_lock);
+        if (now >= 0 && gen == g_rgd.start_gen && g_rgd.start_len && g_rgd.retries < 3 &&
+            g_rgd.phone_ok && !g_rgd.off && *r_cp_link == link) {
+            g_rgd.retry_link = link;
+            g_rgd.retry_due = now + (1000 << g_rgd.retries);
+        }
+        pthread_mutex_unlock(&g_rgd_lock);
+    }
+    return ok;
+}
+
+/* The USB loop serializes retries with incoming START and STOP. */
+static void rgd_retry(int64_t now) {
+    uint8_t m[RGD_START_CAP];
+    pthread_mutex_lock(&g_rgd_lock);
+    void *link = g_rgd.retry_link;
+    if (link && *r_cp_link != link) rgd_cancel_locked();
+    if (g_rgd.retry_link && now < 0) now = monotonic_ms();
+    if (!g_rgd.retry_link || now < g_rgd.retry_due) {
+        pthread_mutex_unlock(&g_rgd_lock);
+        return;
+    }
+    size_t n = g_rgd.start_len;
+    memcpy(m, g_rgd.start, n);
+    unsigned gen = g_rgd.start_gen, attempt = ++g_rgd.retries;
+    g_rgd.retry_link = NULL;
+    pthread_mutex_unlock(&g_rgd_lock);
+    int ok = rgd_start(link, m, n, gen);
+    if (CLUSTER_DIAG) dlog("rgd START retry=%u queued=%d", attempt, ok);
+}
+
 static void rgd_car_identify(const uint8_t *m, uint32_t n) {
     size_t pl = 0;
     const uint8_t *p = iap_param(m, n, ID_RGD_COMPONENT, &pl);
@@ -2583,6 +2640,7 @@ static void rgd_car_identify(const uint8_t *m, uint32_t n) {
     if (p && pl > RGD_COMP_CAP) p = NULL;
     if (p && pl >= 10 && be16(p + 4) == 6 && be16(p + 6) == 0) cid = be16(p + 8);
     pthread_mutex_lock(&g_rgd_lock);
+    rgd_cancel_locked();
     g_rgd.comp_len = p ? pl : 0;
     if (p) memcpy(g_rgd.comp, p, pl);
     g_rgd.start_len = 0;
@@ -2598,6 +2656,8 @@ static void rgd_car_identify(const uint8_t *m, uint32_t n) {
 static void rgd_car_route(unsigned id, const uint8_t *m, uint32_t n) {
     int send;
     pthread_mutex_lock(&g_rgd_lock);
+    rgd_cancel_locked();
+    unsigned gen = g_rgd.start_gen;
     g_rgd.start_len = 0;
     if (id == RGD_START && n <= RGD_START_CAP) {
         memcpy(g_rgd.start, m, n);
@@ -2607,7 +2667,8 @@ static void rgd_car_route(unsigned id, const uint8_t *m, uint32_t n) {
     if (CLUSTER_DIAG)
         dlog("rgd car rx=%04x ready=%d off=%d cached=%u", id, g_rgd.phone_ok, g_rgd.off, (unsigned)g_rgd.start_len);
     pthread_mutex_unlock(&g_rgd_lock);
-    send = send && rgd_send_phone(m, n);
+    void *link = r_cp_link ? *r_cp_link : NULL;
+    send = send && (id == RGD_START ? rgd_start(link, m, n, gen) : rgd_queue(link, m, n));
     dlog("rgd car 0x%04x %s", id, send ? "to phone" : "kept for the phone");
 }
 
@@ -2615,11 +2676,13 @@ static void rgd_replay_start(void) {
     uint8_t m[RGD_START_CAP];
     size_t n;
     pthread_mutex_lock(&g_rgd_lock);
+    rgd_cancel_locked();
+    unsigned gen = g_rgd.start_gen;
     n = g_rgd.phone_ok && !g_rgd.off ? g_rgd.start_len : 0;
     memcpy(m, g_rgd.start, n);
     pthread_mutex_unlock(&g_rgd_lock);
     if (CLUSTER_DIAG) dlog("rgd phone link up replay_len=%u", (unsigned)n);
-    if (n && rgd_send_phone(m, n)) dlog("rgd car 0x%04x replayed to the new phone link", RGD_START);
+    if (n && rgd_start(*r_cp_link, m, n, gen)) dlog("rgd car 0x%04x replayed to the new phone link", RGD_START);
 }
 
 /* Trace only numeric guidance fields. Missing state and distance use -1 and "-" respectively. */
@@ -2830,6 +2893,7 @@ static int rgd_phone_ready(void *link, uint8_t *data, uint32_t len, uint8_t sess
         if (CLUSTER_DIAG) dlog("rgd phone Identify start");
         pthread_mutex_lock(&g_rgd_lock);
         g_rgd.phone_ok = g_pwr.phone_ok = 0;
+        rgd_cancel_locked();
         g_rgd.logged = 0;
         g_pwr.to_car = g_pwr.dropped = 0;
         g_pwr.level = g_pwr.state = -1;
@@ -2839,6 +2903,7 @@ static int rgd_phone_ready(void *link, uint8_t *data, uint32_t len, uint8_t sess
         /* The battery goes first: it is the newer and less proven addition. */
         int pwr, rgd;
         pthread_mutex_lock(&g_rgd_lock);
+        rgd_cancel_locked();
         pwr = g_pwr.phone_ok;
         rgd = g_rgd.phone_ok && !pwr;
         if (pwr) g_pwr.off = 1;
@@ -2853,7 +2918,8 @@ static int rgd_phone_ready(void *link, uint8_t *data, uint32_t len, uint8_t sess
     t_rgd_phone = 1;
     rc = r_phone_ready(link, data, len, session);
     t_rgd_phone = 0;
-    if (!before && r_cp_link && *r_cp_link) {
+    if (before && r_cp_link && !*r_cp_link) rgd_cancel();
+    if (r_cp_link && before != *r_cp_link && *r_cp_link) {
         rgd_replay_start();
         pwr_replay_start();
     }
@@ -3114,6 +3180,10 @@ int iAP2LinkRunLoopRunOnce(void *loop, void *packet) {
                 timeouts, retries, eaks, ack, last_ack_ms);
     }
     if (!before || after == USB_DETACHED || (events & 2)) attempts = rx = ack = timeouts = 0;
+    if (after == USB_DETACHED || (events & 2) || (before == USB_CONNECTED && after != USB_CONNECTED))
+        rgd_cancel();
+    else if (after == USB_CONNECTED)
+        rgd_retry(-1);
     if (before != USB_CONNECTED || after != USB_FAILED) return rc;
 
     /* Only a fresh Connected -> Failed transition, never idle or unplug.

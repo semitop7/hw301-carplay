@@ -1069,6 +1069,43 @@ static void test_rgd_bridge(void) {
     iAP2LinkQueueSendData(NULL, m, (uint32_t)n, 1, NULL, NULL);
     assert(sent_calls == 7 && sent_len == n);
 }
+static void test_rgd_retry(void) {
+    uint8_t m[16];
+    size_t n = msg(m, RGD_START, NULL, 0);
+    phone_link_var = &fake_link;
+    g_rgd.phone_ok = 1;
+    queue_rc = 0;
+    int base = sent_calls;
+    rgd_car_route(RGD_START, m, n);
+    for (int i = 0; i < 3; i++) {
+        int64_t due = g_rgd.retry_due;
+        assert(g_rgd.retry_link == phone_link_var);
+        rgd_retry(due - 1);
+        assert(sent_calls == base + 1 + i);
+        rgd_retry(due);
+    }
+    rgd_retry(INT64_MAX);
+    assert(sent_calls == base + 4 && !g_rgd.retry_link);
+    rgd_replay_start();
+    assert(g_rgd.retry_link);
+    queue_rc = 1;
+    rgd_retry(INT64_MAX);
+    assert(!g_rgd.retry_link && sent_calls == base + 6);
+    queue_rc = 0;
+    rgd_car_route(RGD_START, m, n);
+    phone_link_var = NULL;
+    rgd_retry(INT64_MAX);
+    assert(!g_rgd.retry_link && sent_calls == base + 7);
+    phone_link_var = &fake_link;
+    rgd_car_route(RGD_START, m, n);
+    n = msg(m, RGD_STOP, NULL, 0);
+    rgd_car_route(RGD_STOP, m, n);
+    rgd_retry(INT64_MAX);
+    assert(!g_rgd.retry_link && !g_rgd.start_len && sent_calls == base + 9);
+    queue_rc = 1;
+    phone_link_var = NULL;
+    g_rgd.phone_ok = 0;
+}
 /* ---- battery bridge (iAP2 power 0xAE00-0xAE02) ---- */
 static size_t power_update(uint8_t *m, int draw, int state, int level) {
     uint8_t p[64];
@@ -1369,6 +1406,7 @@ int main(void) {
     test_phone_crypto();
     test_rgd_identify();
     test_rgd_bridge();
+    test_rgd_retry();
     test_pwr_bridge();
     test_regressions();
     car_reset(1);
