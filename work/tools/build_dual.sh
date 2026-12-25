@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Build the HW301 dual-screen (Virtual Cockpit) image from cluster_dual.c.
+# Build the HW301 dual-screen (Virtual Cockpit) shim and link its modules into
+# one libCoreUtils.so, with cluster_dual.c as the primary source file.
 # No dongle shell needed: USB transport is selected per session.
 #
 #   build_dual.sh [target]          target = release | release-input | optA | optA-input
 #   build_dual.sh --code [target]   print the target's OTA version code, build nothing
 #
-#   release        -> hw301_v1182.tar  automatic paired or legacy USB
+#   release        -> hw301_v1184.tar  automatic paired or legacy USB
 #   release-input  -> hw301_v1174.tar  Input ChaCha key diagnostic
-#   optA           -> hw301_v1183.tar  same as release + logging
+#   optA           -> hw301_v1185.tar  logging + Route Guidance trace
 #   optA-input     -> hw301_v1175.tar  logging + Input key diagnostic
 #
 # The codes below are the only place an image version is set: scripts/build_hw301_release.sh
@@ -34,10 +35,11 @@ build_step() {
 print_code=0
 if [ "${1:-}" = --code ]; then print_code=1; shift; fi
 
-case "${1:-release}" in
-  release)       code=1182 extra="-DCLUSTER_DIAG=0" ;;
+export HW301_TARGET="${1:-release}"
+case "$HW301_TARGET" in
+  release)       code=1184 extra="-DCLUSTER_DIAG=0" ;;
   release-input) code=1174 extra="-DCLUSTER_DIAG=0 -DCLUSTER_KEY_INPUT=1" ;;
-  optA)          code=1183 extra="" ;;
+  optA)          code=1185 extra="" ;;
   optA-input)    code=1175 extra="-DCLUSTER_KEY_INPUT=1" ;;
   *) usage ;;
 esac

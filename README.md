@@ -5,8 +5,8 @@ This project is a fork of the `dongle/hw301` directory from [kamgurgul/mib2q-car
 ## Overview
 
 This firmware lets the **HW301** wireless CarPlay adapter relay the main screen
-(Stream 110) and a separate instrument cluster map (Stream 111). Use **v1182**
-for everyday use or **v1183** for diagnostics. Both build on upstream v1180.
+(Stream 110) and a separate instrument cluster map (Stream 111). Use **v1184**
+for everyday use or **v1185** for navigation diagnostics. Both build on upstream v1180.
 
 ## Compatibility
 
@@ -15,7 +15,7 @@ This repository contains dongle firmware only. The head unit must support the se
 
 | Head unit | Setup | In-car verification |
 |---|---|---|
-| PSA NAC with Visteon cluster | Patch 06 with cluster video enabled | The cluster map works over paired USB with v1182. |
+| PSA NAC with Visteon cluster | Patch 06 with cluster video enabled | The cluster map was verified over paired USB with v1182. |
 | Audi MHI2Q with Virtual Cockpit | [Upstream installation](https://github.com/kamgurgul/mib2q-carplay/blob/v1.7/docs/deploy/hw301-dongle.md) with Cluster video ON | Upstream reported success with v1180. This fork has not been tested on Audi. |
 
 ## Features
@@ -29,14 +29,16 @@ This repository contains dongle firmware only. The head unit must support the se
 
 ## Firmware versions
 
-The first two rows are builds of this fork. The other rows document
+The first four rows are builds of this fork. The other rows document
 [upstream releases](https://github.com/kamgurgul/mib2q-carplay/releases).
 Each rebuild gets a new timestamp in `/clbuild.txt`. The stock APP version stays at 129.
 
 | image | marker | what |
 |---|---|---|
-| v1182 | `v1182-20261222175117` | v1180 plus automatic USB transport selection for Stream 111. Paired sessions (including PSA NAC) use ChaCha20-Poly1305. Unpaired sessions keep AES-CTR. |
-| v1183 | `v1183-20261222182807` | **same version as v1182** with diagnostic logging and optional H.264 capture (`build_dual.sh optA`) |
+| v1184 | `v1184-20261225134442` | Fixes frozen navigation hints and Bluetooth retry issues; includes a global refactor and optimizations. |
+| v1185 | `v1185-20261224210552` | **same version as v1184** Route Guidance tracing (`build_dual.sh optA`). |
+| v1182 | `v1182-20261224113837` | Automatic USB transport selection for Stream 111. Paired sessions (including PSA NAC) use ChaCha20-Poly1305. Unpaired sessions keep AES-CTR. |
+| v1183 | `v1183-20261222182807` | **same version as v1182** with optional H.264 capture |
 | v1180 | `v1180-20261129185611` | Upstream base, v1178 plus the battery bridge (iAP2 power 0xAE00-0xAE02, battery level and charging state only). Car-tested (reported 2026-12-03); first car pass 2026-11-29 as v1181. See FINDINGS "Battery bridge" |
 | v1181 | `v1181-20261129185623` | **same version as v1180** with upstream logging |
 | v1178 | `v1178-20261124092549` | v1176 plus the car's current view (`initialViewArea`, `adjacentViewAreas`) in `/info` for a phone that reconnects within a car session ([upstream #68](https://github.com/kamgurgul/mib2q-carplay/issues/68)). Car-tested (reported 2026-11-25) |
@@ -60,13 +62,19 @@ Run from the repository root with Docker running, Python 3 and squashfs-tools
 (`brew install squashfs` on macOS or `apt install squashfs-tools` on Linux).
 
 ```bash
-./work/tools/build_dual.sh release  # work/out/hw301_v1182.tar
-./work/tools/build_dual.sh optA     # work/out/hw301_v1183.tar
+./work/tools/build_dual.sh release  # work/out/hw301_v1184.tar
+./work/tools/build_dual.sh optA     # work/out/hw301_v1185.tar
 ```
 
 The build uses `fw/v129/app.img` and checks the stock binaries with
 [check_native_abi.py](work/tools/check_native_abi.py) before packaging
-[cluster_dual.c](work/src/cluster_dual.c) as `libCoreUtils.so`.
+[cluster_dual.c](work/src/cluster_dual.c), [cluster_bt.c](work/src/cluster_bt.c),
+[cluster_iap2.c](work/src/cluster_iap2.c), [cluster_diag.c](work/src/cluster_diag.c) and
+[cluster_video.c](work/src/cluster_video.c)
+as a single `libCoreUtils.so`. [cluster.h](work/src/cluster.h) contains their private shared
+interfaces and build-time defaults. USB tracing is compiled only with `CLUSTER_DIAG` enabled.
+[build.sh](work/tools/build.sh) defines the module list for all targets.
+The build checks required exports before packaging and stops if a hook is missing.
 Building does not flash the adapter.
 
 ## Flash
@@ -83,7 +91,7 @@ Confirm the device name and `"hwtype":301`. In the same terminal, select the ver
 you built and check the upload plan.
 
 ```bash
-VERSION=1182  # 1183 for diagnostics
+VERSION=1184  # 1185 for diagnostics
 python3 work/tools/flash_local.py "work/out/hw301_v$VERSION.tar" --host "$IP" --version "$VERSION" --dry-run
 ```
 
@@ -93,15 +101,59 @@ and reconnect to the dongle Wi-Fi. Verify the installed build with
 
 ## Diagnostics
 
-v1183 adds diagnostic logging. H.264 recording is off unless
+Both builds attempt USB iAP2 recovery on a Connected → Failed transition while
+the USB worker is active and Route Guidance is enabled. The dongle calls the native
+RST helper when available, rechecks USB activity and restarts detection up to twice.
+The two attempts become available again after ACKs advance over at least 60 seconds
+of continuous connection. A gap longer than 60 seconds starts a new observation
+period. Idle navigation alone never triggers recovery.
+
+The guidance and battery bridges require successful queuing of the phone Identify.
+If the phone queue refuses a cached Route Guidance START, the USB loop retries
+up to three times, on its first pass after delays of 1, 2 and 4 seconds.
+STOP, session changes and successful queuing cancel pending retries.
+Stream 111 closes the phone receiver after four seconds without progress on a
+partial header or an announced body. Idle time between frames is unrestricted.
+These recovery paths still need in-car validation.
+
+Use `optA` (v1185) to trace iAP2 Route Guidance.
+
+- `iap2.log` in the downloaded archive records state changes and recovery attempts.
+  `deferred` counts early packet retries skipped during timeout scans. `blocked` counts
+  send checks stopped by a full pending list or the experimental limit of two
+  unacknowledged USB data packets. Neither counter measures packet loss.
+  Compare `pending` with local `capacity` and `inflight` with `limit`.
+  The peer's advertised `tx_window` stays unchanged.
+- Compare `nav phone` and `nav usb` by message ID, length and checksum for the first
+  24 Route Guidance updates or maneuvers per side. USB samples precede the write.
+  Matching samples alone cannot confirm delivery to the car.
+- `io` tracks successful USB reads before parsing, received packets, bytes written
+  and failed or short writes. Check `app.log` for native USB read errors.
+  On failure, `iap2.log` includes up to 48 packet headers with write results for TX.
+  `rst_called=1` confirms the local call only. Save the archive before rebooting.
+- `rgd iap2 state` shows USB state changes and ACK timer events. Look for
+  `5->7` (failure), `recovery attempt`, then a transition back to 5 (connected).
+  State 2 means detection has started. Check for fresh START and route updates afterwards.
+- `rgd iap2 usb queue` records local USB enqueue results. An accepted message
+  (`rc=1`) does not confirm that the car displayed it.
+- `rgd car rx` and `rgd queue` show START/STOP and the local queue result (1 accepted, 0 failed).
+- `rgd partial` shows fragments. `rgd rx` shows complete phone updates, maneuvers and lanes.
+  A missing route state is logged as `-1` and a missing distance as `-`.
+- `rgd usb return` means the USB forwarding function returned. It cannot confirm delivery to the cluster.
+
+In diagnostic builds, H.264 recording is off unless
 `/mnt/UDISK/cluster_dump.on` exists on the dongle. When enabled, the dongle
 writes cluster frames to `/mnt/UDISK/c111.h264`.
 
-After a drive, reconnect on bench power using the [same IP](#flash) and fetch the logs.
+Once parked, keep the dongle powered and save logs promptly. A reboot clears the kernel log.
+
+On v1185 (`optA`), open the [dongle IP](#flash) in Safari and tap **Download logs**
+above **Error report**. This saves the archive locally. The separate report form
+sends logs to the vendor. Alternatively, use the terminal:
 
 ```bash
 python3 work/tools/getlogs.py --host "$IP"
-grep -a cluster_dual work/logs/dmesg.log | tail -60
+grep -a 'cluster_dual: rgd' work/logs/dmesg.log > work/logs/rgd.log
 ```
 
 [.gitignore](.gitignore) excludes local builds, logs, personal flash backups

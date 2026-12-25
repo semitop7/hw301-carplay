@@ -9,9 +9,15 @@ static int bind_test(int, const struct sockaddr *, socklen_t);
 #define bind            bind_test
 #define CLUSTER_STEP    3
 #define STEP_DECRYPT    1
+#ifndef CLUSTER_DIAG
 #define CLUSTER_DIAG    0
+#endif
 #define HW301_HOST_TEST 1
 #include "../work/src/cluster_dual.c"
+#include "../work/src/cluster_bt.c"
+#include "../work/src/cluster_iap2.c"
+#include "../work/src/cluster_diag.c"
+#include "../work/src/cluster_video.c"
 #include "hw301_cf_stub.h"
 #undef pthread_create
 #undef pthread_detach
@@ -462,6 +468,83 @@ static void test_paired_stream111(void) {
     t_release(req);
     t_release(root);
 }
+struct relay_reader {
+    int fd;
+    uint8_t *data;
+    size_t len;
+    int result;
+};
+static void *read_relay_after_pause(void *context) {
+    struct relay_reader *reader = context;
+    size_t off = 0;
+    usleep(100000);
+    while (off < reader->len) {
+        struct pollfd pf = {reader->fd, POLLIN, 0};
+        ssize_t n;
+        if (poll(&pf, 1, 3000) != 1) {
+            reader->result = -1;
+            return NULL;
+        }
+        n = recv(reader->fd, reader->data + off, reader->len - off, 0);
+        if (n <= 0) {
+            reader->result = -1;
+            return NULL;
+        }
+        off += (size_t)n;
+    }
+    return NULL;
+}
+static int ctr_identity(void *context, const void *src, size_t len, void *dst) {
+    (void)context;
+    if (src != dst) memmove(dst, src, len);
+    return 0;
+}
+static void test_relay_backpressure(void) {
+    const size_t body_len = 512 * 1024;
+    const size_t wire_len = sizeof(ScreenHeader) + body_len;
+    int fds[2], send_buffer = 4096, attached = 1;
+    int (*old_ctr_update)(void *, const void *, size_t, void *) = r_ctr_update;
+    unsigned old_for_gen = g_relay.for_gen;
+    unsigned long old_relayed = g_relay.relayed, old_err = g_relay.err, old_dropped = g_relay.dropped;
+    int old_enc = g_relay.enc, old_dead = g_relay.dead, old_backlog = g_relay.backlog;
+    int old_nokey_logged = g_relay.nokey_logged, old_paired = car_paired;
+    uint8_t *body = malloc(body_len), *wire = malloc(wire_len);
+    ScreenHeader h = {.bodySize = body_len};
+    struct relay_reader reader;
+    pthread_t thread;
+    assert(g_relay.fd < 0 && !g_relay.enc);
+    assert(body && wire && !socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    assert(!setsockopt(fds[0], SOL_SOCKET, SO_SNDBUF, &send_buffer, sizeof send_buffer));
+    memset(body, 0x5a, body_len);
+    reader = (struct relay_reader){.fd = fds[1], .data = wire, .len = wire_len};
+    g_relay.fd = fds[0];
+    g_relay.enc = 1;
+    g_relay.for_gen = g_hu_gen;
+    g_relay.dead = 0;
+    g_relay.relayed = g_relay.err = g_relay.dropped = 0;
+    car_paired = 0;
+    r_ctr_update = ctr_identity;
+    assert(!pthread_create(&thread, NULL, read_relay_after_pause, &reader));
+    relay_frame(g_rx_gen, &attached, &h, body, NULL, NULL, 0);
+    assert(g_relay.relayed == 1 && g_relay.err == 0 && g_relay.fd == fds[0]);
+    assert(!pthread_join(thread, NULL) && !reader.result);
+    assert(!memcmp(wire, &h, sizeof h) && !memcmp(wire + sizeof h, body, body_len));
+    g_relay.fd = -1;
+    g_relay.enc = old_enc;
+    g_relay.for_gen = old_for_gen;
+    g_relay.dead = old_dead;
+    g_relay.relayed = old_relayed;
+    g_relay.err = old_err;
+    g_relay.dropped = old_dropped;
+    g_relay.backlog = old_backlog;
+    g_relay.nokey_logged = old_nokey_logged;
+    car_paired = old_paired;
+    r_ctr_update = old_ctr_update;
+    close(fds[0]);
+    close(fds[1]);
+    free(wire);
+    free(body);
+}
 static int verify_error;
 static void cc_init(void *c, const uint8_t *k, const uint8_t *n) {
     (void)c;
@@ -486,12 +569,33 @@ static size_t cc_verify(void *c, void *d, const uint8_t *tag, int *err) {
     *err = verify_error;
     return 0;
 }
+static void test_stream111_stall(void) {
+    int fds[2];
+    uint8_t buf[4];
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    /* Idle between frames remains valid even beyond the test stall budget. */
+    assert(read_full(fds[0], buf, sizeof buf, g_rx_gen, 1, 10) == 2);
+    assert(write(fds[1], "abcd", 4) == 4);
+    assert(read_full(fds[0], buf, sizeof buf, g_rx_gen, 1, 10) == 1 && !memcmp(buf, "abcd", 4));
+    assert(read_full(fds[0], buf, sizeof buf, g_rx_gen, 0, 10) == -1 && errno == ETIMEDOUT);
+    assert(write(fds[1], "a", 1) == 1);
+    assert(read_full(fds[0], buf, sizeof buf, g_rx_gen, 1, 10) == -1 && errno == ETIMEDOUT);
+    close(fds[0]);
+    close(fds[1]);
+}
+/* The v129 pairing pointer lies beyond sizeof(test_cf) on 32-bit hosts. */
+static CFRef phone_session(void) {
+    union { test_cf cf; uint8_t bytes[0x3ec + sizeof(void *)]; } *session = calloc(1, sizeof *session);
+    assert(session);
+    session->cf.type = 1;
+    session->cf.refs = 1;
+    return &session->cf;
+}
 static void test_phone_lifecycle(void) {
-    CFRef session = t_new(1), req = stream_request(111, 77), resp = NULL, root = profile();
+    CFRef session = phone_session(), req = stream_request(111, 77), resp = NULL, root = profile();
     int fds[2];
     uint8_t done = 9;
     unsigned gen;
-    /* test_cf has enough aligned storage for the v129 pairing-session pointer. */
     {
         void *pair = (void *)1;
         memcpy((char *)session + 0x3ec, &pair, sizeof pair);
@@ -535,7 +639,7 @@ static void test_phone_lifecycle(void) {
     t_release(root);
 }
 static void test_phone_setup_failures(void) {
-    CFRef session = t_new(1), root = profile();
+    CFRef session = phone_session(), root = profile();
     int mixed, fault;
     void *pair = (void *)1;
     memcpy((char *)session + 0x3ec, &pair, sizeof pair);
@@ -942,6 +1046,7 @@ static int fake_link;
 static uint8_t car_msg[1024];
 static size_t car_len;
 static int car_calls, car_stock, phone_stock;
+static int queue_rc = 1;
 static int queue_send(void *l, const uint8_t *d, uint32_t n, uint8_t s, void *c, void *done) {
     (void)l;
     (void)c;
@@ -951,7 +1056,7 @@ static int queue_send(void *l, const uint8_t *d, uint32_t n, uint8_t s, void *c,
     sent_len = n;
     sent_session = s;
     ++sent_calls;
-    return 1;
+    return queue_rc;
 }
 static void to_car(const uint8_t *d, uint32_t n, int flag) {
     assert(!flag && n <= sizeof car_msg);
@@ -1000,8 +1105,14 @@ static void test_rgd_bridge(void) {
     n = msg(m, RGD_START, p, param(p, 0, start_body, 3));
     rgd_car_ready(NULL, m, (uint32_t)n, 1);
     assert(!sent_calls && g_rgd.start_len == n && car_stock == 2);
-    /* phone identifies: the stock Identify leaves with the component */
+    /* A rejected Identify cannot enable either bridge. */
     n = msg(m, IAP_ID_START, NULL, 0);
+    queue_rc = 0;
+    rgd_phone_ready(NULL, m, (uint32_t)n, 1);
+    assert(sent_calls == 1 && !g_rgd.phone_ok && !g_pwr.phone_ok);
+    queue_rc = 1;
+    sent_calls = 0;
+    /* phone identifies: the stock Identify leaves with the component */
     rgd_phone_ready(NULL, m, (uint32_t)n, 1);
     assert(sent_calls == 1 && iap_param(sent_msg, sent_len, ID_RGD_COMPONENT, &cn) && g_rgd.phone_ok && !t_rgd_phone);
     /* stock attaches the phone link: the start is replayed on the control session */
@@ -1061,6 +1172,57 @@ static void test_rgd_bridge(void) {
     g_pwr.off = 0;
     iAP2LinkQueueSendData(NULL, m, (uint32_t)n, 1, NULL, NULL);
     assert(sent_calls == 7 && sent_len == n);
+}
+static void test_usb_recovery_budget(void) {
+    struct usb_recovery r = {.attempts = 2, .first_ack = -1};
+    usb_recovery_progress(&r, 1, 1, 1000);
+    usb_recovery_progress(&r, 1, 0, 62000);
+    assert(r.attempts == 2); /* elapsed time without new ACKs */
+    usb_recovery_progress(&r, 1, 1, 63000);
+    assert(r.attempts == 2); /* long silence starts a fresh interval */
+    usb_recovery_progress(&r, 0, 0, 64000);
+    usb_recovery_progress(&r, 1, 1, 65000);
+    usb_recovery_progress(&r, 1, 1, 124999);
+    assert(r.attempts == 2);
+    usb_recovery_progress(&r, 1, 1, 125000);
+    assert(!r.attempts);
+}
+static void test_rgd_retry(void) {
+    uint8_t m[16];
+    size_t n = msg(m, RGD_START, NULL, 0);
+    phone_link_var = &fake_link;
+    g_rgd.phone_ok = 1;
+    queue_rc = 0;
+    int base = sent_calls;
+    rgd_car_route(RGD_START, m, n);
+    for (int i = 0; i < 3; i++) {
+        int64_t due = g_rgd.retry.due;
+        assert(g_rgd.retry.link == phone_link_var);
+        rgd_retry(due - 1);
+        assert(sent_calls == base + 1 + i);
+        rgd_retry(due);
+    }
+    rgd_retry(INT64_MAX);
+    assert(sent_calls == base + 4 && !g_rgd.retry.link);
+    rgd_replay_start();
+    assert(g_rgd.retry.link);
+    queue_rc = 1;
+    rgd_retry(INT64_MAX);
+    assert(!g_rgd.retry.link && sent_calls == base + 6);
+    queue_rc = 0;
+    rgd_car_route(RGD_START, m, n);
+    phone_link_var = NULL;
+    rgd_retry(INT64_MAX);
+    assert(!g_rgd.retry.link && sent_calls == base + 7);
+    phone_link_var = &fake_link;
+    rgd_car_route(RGD_START, m, n);
+    n = msg(m, RGD_STOP, NULL, 0);
+    rgd_car_route(RGD_STOP, m, n);
+    rgd_retry(INT64_MAX);
+    assert(!g_rgd.retry.link && !g_rgd.start_len && sent_calls == base + 9);
+    queue_rc = 1;
+    phone_link_var = NULL;
+    g_rgd.phone_ok = 0;
 }
 /* ---- battery bridge (iAP2 power 0xAE00-0xAE02) ---- */
 static size_t power_update(uint8_t *m, int draw, int state, int level) {
@@ -1354,6 +1516,8 @@ int main(void) {
     test_native_setup();
     test_car_setup_recovery();
     test_paired_stream111();
+    test_relay_backpressure();
+    test_stream111_stall();
     test_phone_lifecycle();
     test_phone_setup_failures();
     test_controls();
@@ -1362,6 +1526,8 @@ int main(void) {
     test_phone_crypto();
     test_rgd_identify();
     test_rgd_bridge();
+    test_rgd_retry();
+    test_usb_recovery_budget();
     test_pwr_bridge();
     test_regressions();
     car_reset(1);

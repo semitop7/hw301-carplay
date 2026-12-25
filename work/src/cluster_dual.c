@@ -6,40 +6,8 @@
  * Controls travel through /command in both directions, without a private
  * head-unit protocol. See FINDINGS.md for ABI evidence and validation limits.
  */
-#ifndef CLUSTER_STEP
-#define CLUSTER_STEP 3
-#endif
-#define STEP_RECEIVE (CLUSTER_STEP >= 2)   /* listen, append dataPort, count frames */
-#define STEP_RELAY   (CLUSTER_STEP >= 3)   /* negotiate native car 111 and relay video */
-
-/* Phase A (step 2a) is transport only: frames are counted, not decrypted.
- * Phase B (step 2b, v1148) sets STEP_DECRYPT=1 and opens VIDEO_FRAME with the
- * stock ChaCha20-Poly1305 primitives. CLUSTER_KEY_INPUT=1 swaps to the Input
- * info string when a car trip shows nal_ok stuck at 0. */
-#ifndef STEP_DECRYPT
-#define STEP_DECRYPT 0
-#endif
-#ifndef CLUSTER_KEY_INPUT
-#define CLUSTER_KEY_INPUT 0
-#endif
-
-/* Diagnostics used while bringing the feature up: stock /info dump, the stock
- * 110 response-entry dump, per-SETUP/TEARDOWN stream-type lines and the
- * c111.h264 AU dump. 1 for test builds (unchanged), 0 for the release build
- * (build_dual.sh release). Status, error and 10 s frame-rate lines stay. */
-#ifndef CLUSTER_DIAG
-#define CLUSTER_DIAG 1
-#endif
-
-/* Which /info edits to apply (step 1 found iOS ends the session right after our
- * modified /info; this isolates the cause). bit0 = merge enabledFeatures,
- * bit1 = append the cluster display. 0 = stock /info, logged only. */
-#ifndef CLUSTER_ADVERT
-#define CLUSTER_ADVERT 3
-#endif
-#define ADVERT_FEATURES (CLUSTER_ADVERT & 1)
-#define ADVERT_DISPLAY  (CLUSTER_ADVERT & 2)
 #define _GNU_SOURCE
+#include "cluster.h"
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -54,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -74,6 +43,7 @@
 #define HU_CONNECT_MS 1000       /* runs on the phone read path: keep it short */
 #define HU_RETRY_S    5             /* pre-connect retry interval */
 #define HU_MAX_TRIES  12          /* per head-unit key generation (~1 min) */
+#define FRAME_STALL_MS 4000        /* no progress on a partial 111 header or its announced body */
 #define HU_WRITE_MS   60           /* max per-frame wait for the head-unit socket; else drop */
 #define KF_LATE_S     3              /* one more key frame this long after the relay attaches */
 #define SPSSI_SIZE    0x2b8         /* SetupProxyScreenSecurityInfo span, v129 */
@@ -150,7 +120,6 @@ static const void *array_cb, *dict_key_cb, *dict_val_cb, *bool_false;
 
 /* introspection (optional; resolved best-effort, not required by the hooks) */
 static void (*cf_dict_apply)(CFRef, void (*)(CFRef, CFRef, void *), void *);
-static CFRef (*cf_num_create)(CFRef, int, const void *);   /* CFNumberCreate, for adjacentViewAreas */
 static int64_t (*cf_get_i64)(CFRef, OSStatus *);
 static unsigned long (*cf_number_type)(void);
 static unsigned long (*cf_boolean_type)(void);
@@ -184,7 +153,7 @@ static uint8_t g_car_master[16];
 static int g_car_pending;
 static void car_reset(int forget_display);
 static void car_reset_stream(void);
-static int car_needs_setup(void);
+
 static int car_needs_setup_for(uint64_t main_cid);
 static void capture_car_command(CFRef request);
 static void service_car_commands(void *session, unsigned gen);
@@ -211,7 +180,8 @@ static int g_rx_active; /* current g_rx_gen receiver accepted peer and polls car
 static unsigned g_hu_gen;
 
 /* ---- logging ----------------------------------------------------------- */
-static void dlog(const char *fmt, ...) {
+#if CLUSTER_DIAG
+CLUSTER_INTERNAL void dlog(const char *fmt, ...) {
     char b[256], line[288];
     va_list ap;
     int n;
@@ -227,11 +197,12 @@ static void dlog(const char *fmt, ...) {
     }
     close(fd);
 }
+#endif
 
-static int flag(const char *path) {
+CLUSTER_INTERNAL int flag(const char *path) {
     return access(path, F_OK) == 0;
 }
-static int disabled(void) {
+CLUSTER_INTERNAL int disabled(void) {
     const char *e = getenv("CLUSTER_DUAL");
     if (e && e[0] == '0') return 1;
     return flag(OFF_FILE);
@@ -247,21 +218,29 @@ static int disabled(void) {
 #ifdef HW301_HOST_TEST
 #define dlsym_plain dlsym
 #define time_plain  time
+#define clock_plain clock_gettime
+typedef struct timespec PlainTime;
 #else
 void *dlsym_plain(void *__restrict, const char *__restrict) __asm__("dlsym");
 long time_plain(long *) __asm__("time");
+typedef struct { int32_t tv_sec, tv_nsec; } PlainTime;
+int clock_plain(int, PlainTime *) __asm__("clock_gettime");
 #endif
 
-static void *next_sym(const char *name) {
+CLUSTER_INTERNAL void *next_sym(const char *name) {
     void *p = dlsym_plain(RTLD_NEXT, name);
     return p ? p : dlsym_plain(RTLD_DEFAULT, name);
 }
 
 /* Interposed exported symbols must never fall back to RTLD_DEFAULT or resolve to
  * themselves: missing RTLD_NEXT fails closed instead of recursing to overflow. */
-static void *next_hook(const char *name, uintptr_t self) {
+CLUSTER_INTERNAL void *next_hook(const char *name, uintptr_t self) {
     void *p = dlsym_plain(RTLD_NEXT, name);
     return p && (uintptr_t)p != self ? p : 0;
+}
+
+CLUSTER_INTERNAL void *cluster_default_sym(const char *name) {
+    return dlsym_plain(RTLD_DEFAULT, name);
 }
 
 static void clamp_deadline(long *deadline, long now, long max_wait) {
@@ -295,6 +274,7 @@ static CFRef s_cf(const char *text) {
 }
 
 /* ---- bind ------------------------------------------------------------- */
+static ssize_t (*r_sendmsg)(int, const struct msghdr *, int);
 static void bind_all(void) {
     Dl_info di;
     void *spssi;
@@ -314,6 +294,7 @@ static void bind_all(void) {
             return;                                          \
         }                                                    \
     } while (0)
+    *(void **)&r_sendmsg = next_sym("sendmsg");
     NEED(r_get_i64, "CFDictionaryGetInt64");
     NEED_HOOK(r_ctr_init, "AES_CTR_Init", AES_CTR_Init);
     NEED(r_ctr_update, "AES_CTR_Update");
@@ -359,7 +340,6 @@ static void bind_all(void) {
     *(void **)&cf_cstr_ptr = next_sym("CFStringGetCStringPtr");
     *(void **)&cf_cstr_get = next_sym("CFStringGetCString");
     *(void **)&cf_dict_apply = next_sym("CFDictionaryApplyFunction");
-    *(void **)&cf_num_create = next_sym("CFNumberCreate");
     *(void **)&cf_get_i64 = next_sym("CFGetInt64");
     *(void **)&cf_number_type = next_sym("CFNumberGetTypeID");
     *(void **)&cf_boolean_type = next_sym("CFBooleanGetTypeID");
@@ -474,22 +454,6 @@ static CFRef find_stream(CFRef dict, int type) {
     }
     return 0;
 }
-static void log_stream_types(const char *tag, CFRef dict) {
-    CFRef s = streams_of(dict);
-    char b[96];
-    long i, n;
-    int used;
-    if (!s) {
-        dlog("%s streams=<none>", tag);
-        return;
-    }
-    n = cf_array_count(s);
-    used = snprintf(b, sizeof b, "%s types=", tag);
-    for (i = 0; i < n && i < 8 && used > 0 && used < (int)sizeof b - 8; i++)
-        used += snprintf(b + used, sizeof b - (size_t)used, "%s%d", i ? "," : "", dict_type(cf_array_get(s, i)));
-    dlog("%s", b);
-}
-
 /* ---- caller identity --------------------------------------------------- */
 static int caller_is_cpaa(void *ra) {
     Dl_info di;
@@ -510,12 +474,17 @@ static CFRef get_value(CFRef d, const char *name) {
 }
 
 static int get_int(CFRef d, const char *name, int64_t lo, int64_t hi, int64_t *out) {
-    CFRef k, v = get_value(d, name);
+    CFRef k, v;
     OSStatus e = -1;
     int64_t n;
-    if (!is_type(v, cf_number_type)) return 0;
+    if (!is_type(d, cf_dict_type)) return 0;
     k = s_cf(name);
     if (!k) return 0;
+    v = cf_dict_get(d, k);
+    if (!is_type(v, cf_number_type)) {
+        cf_release(k);
+        return 0;
+    }
     n = r_get_i64(d, k, &e);
     cf_release(k);
     if (e || n < lo || n > hi) return 0;
@@ -720,9 +689,10 @@ static int car_available(void) {
 
 static int car_view_count(void) {
     int count = 0;
+    CFRef areas;
     pthread_mutex_lock(&g_lock);
-    if (g_car_display && is_type(get_value(g_car_display, "viewAreas"), cf_array_type))
-        count = (int)cf_array_count(get_value(g_car_display, "viewAreas"));
+    areas = g_car_display ? get_value(g_car_display, "viewAreas") : 0;
+    if (is_type(areas, cf_array_type)) count = (int)cf_array_count(areas);
     pthread_mutex_unlock(&g_lock);
     return count;
 }
@@ -1070,7 +1040,14 @@ void *CFBinaryPlistV0Create(CFRef request, size_t *len, OSStatus *err) {
 }
 
 /* ---- socket helpers ---------------------------------------------------- */
-static int read_full(int fd, void *buf, size_t len, unsigned gen, int idle_return) {
+CLUSTER_INTERNAL int64_t monotonic_ms(void) {
+    PlainTime ts;
+    if (clock_plain(CLOCK_MONOTONIC, &ts) != 0) return -1;
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static int read_full(int fd, void *buf, size_t len, unsigned gen, int header, int stall_ms) {
+    int64_t deadline = 0;
     uint8_t *p = buf;
     size_t off = 0;
     while (off < len) {
@@ -1081,13 +1058,25 @@ static int read_full(int fd, void *buf, size_t len, unsigned gen, int idle_retur
         if (stale) return -1;
         struct pollfd pf = {fd, POLLIN, 0};
         ssize_t r;
-        int pr = poll(&pf, 1, 100);
+        int wait = 100;
+        if (off || !header) {
+            int64_t now = monotonic_ms();
+            if (now < 0) return -1;
+            if (!deadline) deadline = now + stall_ms;
+            if (now >= deadline) {
+                dlog("111 stalled %s %zu/%zu bytes; closing receiver", header ? "header" : "body", off, len);
+                errno = ETIMEDOUT;
+                return -1;
+            }
+            if (deadline - now < wait) wait = (int)(deadline - now);
+        }
+        int pr = poll(&pf, 1, wait);
         if (pr < 0) {
             if (errno == EINTR) continue;
             return -1;
         }
         if (pr == 0) {
-            if (off == 0 && idle_return) return 2;
+            if (off == 0 && header) return 2;
             continue;
         }
         r = read(fd, p + off, len - off);
@@ -1096,38 +1085,67 @@ static int read_full(int fd, void *buf, size_t len, unsigned gen, int idle_retur
             return r == 0 ? 0 : -1;
         }
         off += (size_t)r;
+        deadline = 0;
     }
     return 1;
 }
 
-static int send_full(int fd, const void *buf, size_t len) {
-    const uint8_t *p = buf;
-    size_t off = 0;
-    while (off < len) {
-        ssize_t w;
+static int wait_writable_until(int fd, int64_t deadline) {
+    for (;;) {
+        int64_t now = monotonic_ms();
         struct pollfd pf = {fd, POLLOUT, 0};
-        int pr = poll(&pf, 1, 2000);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        if (pr == 0) return -1;
-        w = send(fd, p + off, len - off, MSG_NOSIGNAL);
-        if (w <= 0) {
-            if (w < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
-            return -1;
-        }
-        off += (size_t)w;
+        int pr;
+        if (now < 0) return -1;
+        if (now >= deadline) return 0;
+        pr = poll(&pf, 1, (int)(deadline - now));
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr < 0) return -1;
+        if (pr == 0) return 0;
+        if (pf.revents & POLLOUT) return 1;
+        errno = EIO;
+        return -1;
     }
-    return 0;
 }
 
-static int hu_port(void) {
-    int port;
-    pthread_mutex_lock(&g_lock);
-    port = g_car_port;
-    pthread_mutex_unlock(&g_lock);
-    return port;
+static int send_packet(int fd, const ScreenHeader *h, const uint8_t *body, int64_t deadline) {
+    struct iovec vec[] = {{(void *)h, sizeof *h}, {(void *)body, h->bodySize}};
+    struct msghdr msg = {.msg_iov = vec, .msg_iovlen = h->bodySize ? 2 : 1};
+    const int flags = MSG_NOSIGNAL | MSG_DONTWAIT;
+    int64_t stall = 0;
+    while (msg.msg_iovlen) {
+        struct iovec *v = msg.msg_iov;
+        int64_t now = monotonic_ms();
+        ssize_t w;
+        if (now < 0 || (deadline && now >= deadline)) return -1;
+        w = r_sendmsg ? r_sendmsg(fd, &msg, flags) : send(fd, v->iov_base, v->iov_len, flags);
+        if (w < 0 && errno == EINTR) continue;
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            int writable;
+            if (!stall) stall = deadline ? deadline : now + 2000;
+            writable = wait_writable_until(fd, stall);
+            if (writable != 1) {
+                if (!writable) errno = ETIMEDOUT;
+                return -1;
+            }
+            continue;
+        }
+        if (w <= 0) {
+            if (!w) errno = EPIPE;
+            return -1;
+        }
+        stall = 0;
+        while (msg.msg_iovlen && (size_t)w >= v->iov_len) {
+            w -= v->iov_len;
+            v++;
+            msg.msg_iovlen--;
+        }
+        if (w) {
+            v->iov_base = (uint8_t *)v->iov_base + w;
+            v->iov_len -= w;
+        }
+        msg.msg_iov = v;
+    }
+    return 0;
 }
 
 /* The control client's negotiated peer preserves IPv6 scope IDs and supports
@@ -1207,127 +1225,6 @@ static void ask_keyframe(void *session) {
     }
     if (params) cf_release(params);
     if (req) cf_release(req);
-}
-
-/* ---- H.264 sanity checks (the step-2 decrypt test; no dongle shell needed) --
- * A decrypted AVCC access unit tiles exactly into length-prefixed NALs; a wrong
- * key fails this on the first frame. nal_len comes from the avcC (byte 4 & 3)+1. */
-static int au_ok(const uint8_t *p, uint32_t n, int nal_len, int *has_idr) {
-    uint32_t off = 0;
-    int nals = 0;
-    *has_idr = 0;
-    if (nal_len < 1 || nal_len > 4) nal_len = 4;
-    while (off + (uint32_t)nal_len <= n) {
-        uint32_t len = 0;
-        int k;
-        for (k = 0; k < nal_len; k++) len = (len << 8) | p[off + (uint32_t)k];
-        off += (uint32_t)nal_len;
-        if (len == 0 || len > n - off) return 0;
-        if (p[off] & 0x80) return 0;                 /* forbidden_zero_bit must be 0 */
-        if ((p[off] & 0x1f) == 5) *has_idr = 1;      /* IDR slice anywhere in the AU */
-        off += len;
-        nals++;
-    }
-    return off == n && nals > 0;
-}
-
-/* minimal MSB-first bit reader over an RBSP */
-struct br {
-    const uint8_t *p;
-    uint32_t n, pos, bad;
-};
-static unsigned br_bit(struct br *b) {
-    unsigned v;
-    if (b->pos >= b->n * 8) {
-        b->bad = 1;
-        return 0;
-    }
-    v = (b->p[b->pos >> 3] >> (7 - (b->pos & 7))) & 1u;
-    b->pos++;
-    return v;
-}
-static unsigned br_bits(struct br *b, int k) {
-    unsigned v = 0;
-    while (k-- > 0) v = (v << 1) | br_bit(b);
-    return v;
-}
-static unsigned br_ue(struct br *b) {
-    int z = 0;
-    while (!b->bad && br_bit(b) == 0)
-        if (++z > 31) {
-            b->bad = 1;
-            return 0;
-        }
-    return ((1u << z) - 1u) + br_bits(b, z);
-}
-
-/* NAL-length field width + coded WxH from the first SPS in an avcC record.
- * Returns the nal_len (1..4); sets w/h to 0 if the SPS is not parsed. */
-static int avcc_parse(const uint8_t *c, uint32_t n, int *w, int *h) {
-    uint8_t rb[192];
-    uint32_t sps_len, i, rn = 0;
-    unsigned profile, cw, ch, fmo = 1, cl = 0, cr = 0, ct = 0, cb = 0, poc;
-    int nal_len = 4;
-    struct br b;
-    *w = *h = 0;
-    if (n >= 5 && c[0] == 1) nal_len = (c[4] & 3) + 1;
-    if (n < 9 || c[0] != 1 || (c[5] & 0x1f) < 1) return nal_len;
-    sps_len = ((uint32_t)c[6] << 8) | c[7];
-    if (sps_len < 4 || 8 + sps_len > n) return nal_len;
-    for (i = 1; i < sps_len && rn < sizeof rb; i++) {       /* strip header + emulation */
-        if (i >= 3 && c[8 + i] == 3 && c[8 + i - 1] == 0 && c[8 + i - 2] == 0) continue;
-        rb[rn++] = c[8 + i];
-    }
-    b.p = rb;
-    b.n = rn;
-    b.pos = 0;
-    b.bad = 0;
-    profile = br_bits(&b, 8);
-    br_bits(&b, 16);                                        /* constraints + level */
-    br_ue(&b);                                              /* sps id */
-    if (profile == 100 || profile == 110 || profile == 122 || profile == 244 || profile == 44 || profile == 83 ||
-        profile == 86 || profile == 118 || profile == 128) {
-        if (br_ue(&b) == 3) br_bit(&b);                     /* chroma_format_idc */
-        br_ue(&b);
-        br_ue(&b);
-        br_bit(&b);                   /* bit depths, qpprime */
-        if (br_bit(&b)) return nal_len;                     /* scaling lists: give up */
-    }
-    br_ue(&b);                                              /* log2_max_frame_num */
-    poc = br_ue(&b);
-    if (poc == 0) {
-        br_ue(&b);
-    } else if (poc == 1) {
-        unsigned nref, j;
-        br_bit(&b);
-        br_ue(&b);
-        br_ue(&b);
-        nref = br_ue(&b);
-        if (nref > 128) return nal_len;
-        for (j = 0; j < nref; j++) br_ue(&b);
-    }
-    br_ue(&b);
-    br_bit(&b);                                  /* max_num_ref_frames, gaps */
-    cw = br_ue(&b);
-    ch = br_ue(&b);
-    if (br_bit(&b))
-        fmo = 1;
-    else {
-        fmo = 0;
-        br_bit(&b);
-    }  /* frame_mbs_only, field flag */
-    br_bit(&b);                                             /* direct_8x8_inference */
-    if (br_bit(&b)) {
-        cl = br_ue(&b);
-        cr = br_ue(&b);
-        ct = br_ue(&b);
-        cb = br_ue(&b);
-    }
-    if (b.bad) return nal_len;
-    *w = (int)((cw + 1) * 16 - 2 * (cl + cr));
-    *h = (int)((2 - fmo) * (ch + 1) * 16 - 2 * (2 - fmo) * (ct + cb));
-    if (*w <= 0 || *h <= 0) { *w = *h = 0; }
-    return nal_len;
 }
 
 /* ============ PHONE 111 RECEIVER + RELAY ============ */
@@ -1450,10 +1347,6 @@ static int car_needs_setup_for(uint64_t main_cid) {
     pthread_mutex_unlock(&g_lock);
     pthread_mutex_unlock(&g_relay_lock);
     return need;
-}
-
-static int car_needs_setup(void) {
-    return car_needs_setup_for(0);
 }
 
 /* Preserve the complete native command, including UUID, adjacency and any
@@ -1681,7 +1574,7 @@ static int relay_config(unsigned rx_gen, int *thread_attached, const ScreenHeade
     current = rx_gen == g_rx_gen && g_relay.for_gen == g_hu_gen;
     pthread_mutex_unlock(&g_lock);
     if (g_relay.fd >= 0 && current) {
-        if (send_full(g_relay.fd, h, sizeof *h) != 0 || send_full(g_relay.fd, body, h->bodySize) != 0) {
+        if (send_packet(g_relay.fd, h, body, 0) != 0) {
             g_relay.err++;
             relay_drop_locked(1);
             dlog("head-unit config forward failed; relay waits for the next head-unit SETUP");
@@ -1711,7 +1604,6 @@ static int seal_car_frame(ScreenHeader *h, uint8_t *body) {
  * Returns 1 when the caller should request a key frame from the iPhone. */
 static int relay_frame(unsigned rx_gen, int *thread_attached, ScreenHeader *h, uint8_t *body,
                        const ScreenHeader *cfg_hdr, const uint8_t *cfg, uint32_t cfg_len) {
-    uint8_t key[16], iv[16];
     unsigned cur;
     int have, want_kf = 0;
     pthread_mutex_lock(&g_relay_lock);
@@ -1724,10 +1616,6 @@ static int relay_frame(unsigned rx_gen, int *thread_attached, ScreenHeader *h, u
     cur = g_hu_gen;
     have = g_hu_key_valid && g_car_port > 0;
     const int paired = car_paired;
-    if (have) {
-        memcpy(key, g_hu_key, 16);
-        memcpy(iv, g_hu_iv, 16);
-    }
     pthread_mutex_unlock(&g_lock);
 
     if (cur != g_relay.for_gen) {           /* new head-unit SETUP: fresh key, fresh tries */
@@ -1746,6 +1634,7 @@ static int relay_frame(unsigned rx_gen, int *thread_attached, ScreenHeader *h, u
         clamp_deadline(&g_relay.next_try, now, HU_RETRY_S);
         if (now >= g_relay.next_try) {
             int cfd, still_valid;
+            uint8_t key[16], iv[16];
             g_relay.next_try = now + HU_RETRY_S;
             g_relay.tries++;
             pthread_mutex_unlock(&g_relay_lock);
@@ -1753,12 +1642,15 @@ static int relay_frame(unsigned rx_gen, int *thread_attached, ScreenHeader *h, u
             pthread_mutex_lock(&g_relay_lock);
             pthread_mutex_lock(&g_lock);
             still_valid = rx_gen == g_rx_gen && cur == g_hu_gen && g_hu_key_valid && g_car_port > 0;
+            int usable = still_valid && g_relay.for_gen == cur && !g_relay.dead && g_relay.fd < 0;
+            if (usable && !paired && cfd >= 0) {
+                memcpy(key, g_hu_key, sizeof key);
+                memcpy(iv, g_hu_iv, sizeof iv);
+            }
             pthread_mutex_unlock(&g_lock);
-            if (!still_valid || g_relay.for_gen != cur || g_relay.dead || g_relay.fd >= 0) {
+            if (!usable) {
                 if (cfd >= 0) close(cfd);
                 if (!still_valid) {
-                    memset(key, 0, sizeof key);
-                    memset(iv, 0, sizeof iv);
                     pthread_mutex_unlock(&g_relay_lock);
                     return 0;
                 }
@@ -1766,12 +1658,13 @@ static int relay_frame(unsigned rx_gen, int *thread_attached, ScreenHeader *h, u
                 g_relay.fd = cfd;
                 memset(&g_relay.ctx, 0, sizeof g_relay.ctx);
                 g_relay.enc = !paired && r_ctr_init(&g_relay.ctx, key, iv) == 0;
+                memset(key, 0, sizeof key);
+                memset(iv, 0, sizeof iv);
                 if (!paired && !g_relay.enc) {
                     relay_drop_locked(1);
                     dlog("car stream AES init failed; no video sent");
                 } else if (cfg && cfg_len &&        /* replay the real config header + body */
-                           (send_full(g_relay.fd, cfg_hdr, sizeof *cfg_hdr) != 0 ||
-                            send_full(g_relay.fd, cfg, cfg_len) != 0)) {
+                           send_packet(g_relay.fd, cfg_hdr, cfg, 0) != 0) {
                     g_relay.err++;
                     relay_drop_locked(1);
                     dlog("head-unit config replay failed; relay waits for the next head-unit SETUP");
@@ -1788,14 +1681,11 @@ static int relay_frame(unsigned rx_gen, int *thread_attached, ScreenHeader *h, u
             }
         }
     }
-    memset(key, 0, sizeof key);
-    memset(iv, 0, sizeof iv);
     if (g_relay.fd >= 0) {
         if (!*thread_attached) {                /* socket reused across an iPhone 111 reconnect */
             *thread_attached = 1;
             want_kf = 1;
-            if (cfg && cfg_len &&
-                (send_full(g_relay.fd, cfg_hdr, sizeof *cfg_hdr) != 0 || send_full(g_relay.fd, cfg, cfg_len) != 0)) {
+            if (cfg && cfg_len && send_packet(g_relay.fd, cfg_hdr, cfg, 0) != 0) {
                 g_relay.err++;
                 relay_drop_locked(1);
                 dlog("head-unit config replay failed; relay waits for the next head-unit SETUP");
@@ -1810,8 +1700,15 @@ static int relay_frame(unsigned rx_gen, int *thread_attached, ScreenHeader *h, u
          * every later frame desyncs. A drop corrupts the decoder until the next
          * IDR, so ask the phone for a key frame. The common case (head unit
          * keeping up, as in the car test) sends immediately. */
-        struct pollfd wp = {g_relay.fd, POLLOUT, 0};
-        if (poll(&wp, 1, HU_WRITE_MS) == 1 && (wp.revents & POLLOUT)) {
+        int64_t now = monotonic_ms();
+        int64_t deadline = now >= 0 ? now + HU_WRITE_MS : -1;
+        int writable = deadline >= 0 ? wait_writable_until(g_relay.fd, deadline) : -1;
+        if (writable < 0) {
+            int write_errno = errno;
+            g_relay.err++;
+            relay_drop_locked(1);
+            dlog("head-unit write readiness failed errno=%d; relay waits for the next head-unit SETUP", write_errno);
+        } else if (writable) {
             const int sealed = paired ? seal_car_frame(h, body)
                                       : g_relay.enc && r_ctr_update(&g_relay.ctx, body, h->bodySize, body) == 0;
             if (!sealed) {
@@ -1820,10 +1717,12 @@ static int relay_frame(unsigned rx_gen, int *thread_attached, ScreenHeader *h, u
                 pthread_mutex_unlock(&g_relay_lock);
                 return 0;
             }
-            if (send_full(g_relay.fd, h, sizeof *h) != 0 || send_full(g_relay.fd, body, h->bodySize) != 0) {
+            if (send_packet(g_relay.fd, h, body, 0) != 0) {
+                int send_errno = errno;
                 g_relay.err++;
                 relay_drop_locked(1);
-                dlog("head-unit send failed; relay waits for the next head-unit SETUP (err=%lu)", g_relay.err);
+                dlog("head-unit send failed errno=%d; relay waits for the next head-unit SETUP (err=%lu)",
+                     send_errno, g_relay.err);
             } else {
                 g_relay.relayed++;
                 g_relay.backlog = 0;
@@ -1850,6 +1749,18 @@ static void relay_stats(unsigned long *relayed, unsigned long *err, unsigned lon
     pthread_mutex_unlock(&g_relay_lock);
 }
 
+/* Cache relay switches per receiver. Recheck after potentially slow reads. */
+static int relay_enabled(void) {
+    static __thread int enabled;
+    static __thread int64_t refresh;
+    int64_t now = monotonic_ms();
+    if (now < 0 || now >= refresh) {
+        enabled = STEP_RELAY && !disabled() && !flag(NORELAY_FILE);
+        refresh = now + 250;
+    }
+    return enabled;
+}
+
 static void *rx_thread(void *varg) {
     struct rx_arg a = *(struct rx_arg *)varg;
     free(varg);
@@ -1866,8 +1777,8 @@ static void *rx_thread(void *varg) {
 #endif
     /* full cached VIDEO_CONFIG (header + body), replaced on every config */
     ScreenHeader cfg_hdr;
-    uint8_t *cfg = 0;
-    uint32_t cfg_len = 0;
+    uint8_t *cfg = NULL, *frame = NULL;
+    uint32_t cfg_capacity = 0, frame_capacity = 0;
     memset(&cfg_hdr, 0, sizeof cfg_hdr);
 
 #if STEP_DECRYPT
@@ -1916,7 +1827,7 @@ static void *rx_thread(void *varg) {
         uint8_t *body = 0;
         int rr;
 #if STEP_DECRYPT
-        if (STEP_RELAY && !disabled() && !flag(NORELAY_FILE)) {
+        if (relay_enabled()) {
             long now = time_plain(0);
             service_car_commands(a.session, a.gen);
             clamp_deadline(&kf_late, now, KF_LATE_S);
@@ -1926,7 +1837,7 @@ static void *rx_thread(void *varg) {
             }
         }
 #endif
-        rr = read_full(c, &h, sizeof h, a.gen, 1);
+        rr = read_full(c, &h, sizeof h, a.gen, 1, FRAME_STALL_MS);
         if (rr == 2) continue;
         if (rr <= 0) break;
         if (h.bodySize > MAX_BODY) {
@@ -1934,29 +1845,26 @@ static void *rx_thread(void *varg) {
             break;
         }
         if (h.bodySize) {
-            body = malloc(h.bodySize);
-            if (!body) break;
-            if (read_full(c, body, h.bodySize, a.gen, 0) <= 0) {
-                free(body);
-                break;
+            int config = h.opcode == OP_VIDEO_CONFIG;
+            uint8_t **buf = config ? &cfg : &frame;
+            uint32_t *capacity = config ? &cfg_capacity : &frame_capacity;
+            if (h.bodySize > *capacity) {
+                uint8_t *next = realloc(*buf, h.bodySize);
+                if (!next) break;
+                *buf = next;
+                *capacity = h.bodySize;
             }
+            body = *buf;
+            if (read_full(c, body, h.bodySize, a.gen, 0, FRAME_STALL_MS) <= 0) break;
         }
 
         if (h.opcode == OP_VIDEO_CONFIG) {
-            if (body && h.bodySize) {
-                uint8_t *nc = malloc(h.bodySize);   /* cache every config, not just the first */
-                if (nc) {
-                    memcpy(nc, body, h.bodySize);
-                    free(cfg);
-                    cfg = nc;
-                    cfg_len = h.bodySize;
-                    cfg_hdr = h;
-                    nal_len = avcc_parse(cfg, cfg_len, &cfg_w, &cfg_h);
-                    dlog("111 video config body=%u sps=%dx%d nal_len=%d", h.bodySize, cfg_w, cfg_h, nal_len);
-                }
+            if (body) {
+                cfg_hdr = h;
+                nal_len = avcc_parse(cfg, h.bodySize, &cfg_w, &cfg_h);
+                dlog("111 video config body=%u sps=%dx%d nal_len=%d", h.bodySize, cfg_w, cfg_h, nal_len);
                 /* forward a config update to an already-open head-unit socket (plain) */
-                if (STEP_RELAY && dec_ok && !disabled() && !flag(NORELAY_FILE) &&
-                    relay_config(a.gen, &attached, &h, body)) {
+                if (dec_ok && relay_enabled() && relay_config(a.gen, &attached, &h, body)) {
                     ask_keyframe(a.session);
 #if STEP_DECRYPT
                     kf_late = time_plain(0) + KF_LATE_S;
@@ -1980,7 +1888,6 @@ static void *rx_thread(void *varg) {
                          * open (its CTR is independent). */
                         if (++desync >= DESYNC_LIMIT) {
                             dlog("111 nonce desync (%d consecutive verify fails); closing stream", desync);
-                            free(body);
                             break;
                         }
                     } else {
@@ -2020,8 +1927,8 @@ static void *rx_thread(void *varg) {
                 }
 
                 /* relay the authenticated AU; relay_frame re-encrypts with the HU AES key. */
-                if (STEP_RELAY && dec_ok && opened && !disabled() && !flag(NORELAY_FILE) &&
-                    relay_frame(a.gen, &attached, &h, body, &cfg_hdr, cfg, cfg_len)) {
+                if (dec_ok && opened && relay_enabled() &&
+                    relay_frame(a.gen, &attached, &h, body, &cfg_hdr, cfg, cfg_hdr.bodySize)) {
                     ask_keyframe(a.session);           /* outside g_relay_lock */
 #if STEP_DECRYPT
                     if (!kf_late) kf_late = time_plain(0) + KF_LATE_S;
@@ -2030,10 +1937,10 @@ static void *rx_thread(void *varg) {
             }
         }
         /* keepalive / forceKeyFrame / ignore: nothing */
-        free(body);
     }
 
 done:
+    free(frame);
     pthread_mutex_lock(&g_lock);
     if (a.gen == g_rx_gen) g_rx_active = 0;
     pthread_mutex_unlock(&g_lock);
@@ -2079,7 +1986,16 @@ static int open_listener(int *out_port) {
         close(fd);
         return -1;
     }
-    if (getsockname(fd, (struct sockaddr *)&sa, &sl) == 0) *out_port = ntohs(sa.sin6_port);
+    if (getsockname(fd, (struct sockaddr *)&sa, &sl) != 0) {
+        close(fd);
+        return -1;
+    }
+    *out_port = ntohs(sa.sin6_port);
+    if (*out_port == 0) {
+        close(fd);
+        errno = EADDRNOTAVAIL;
+        return -1;
+    }
     return fd;
 }
 
@@ -2234,6 +2150,7 @@ void AirPlayReceiverSessionTearDown(void *session, CFRef request, OSStatus reaso
         return;
     }
     full = !streams_of(request) || cf_array_count(streams_of(request)) == 0;
+    if (full) cluster_iap2_cancel();
     if (full || find_stream(request, TYPE_CLUSTER)) {
         pthread_mutex_lock(&g_lock);
         ++g_rx_gen;
@@ -2254,525 +2171,6 @@ void AirPlayReceiverSessionTearDown(void *session, CFRef request, OSStatus reaso
      * retires the independent stream if the car session also ends. */
     r_teardown(session, stock ? stock : request, reason, done);
     if (stock) cf_release(stock);
-}
-
-/* ============ ROUTE GUIDANCE (iAP2 0x5200-0x5204) ============
- * Stock CPAAProxyEx relays iAP2 between the car (USB link, the dongle is the
- * device) and the phone (iAP over CarPlay, the dongle is the accessory) from
- * fixed tables. The phone Identify (CPSendIAP2MsgIds / CPRecvIAP2MsgIds) has no
- * route guidance, and both relays drop 0x52xx. With the head-unit hook the car
- * Identify carries RouteGuidanceDisplayComponent (0x1E) and the car keeps
- * sending StartRouteGuidanceUpdate (0x5200), which never reaches the phone.
- * The bridge copies the car's 0x1E component and the five message IDs into the
- * phone Identify, relays the car's start/stop to the phone and the phone's
- * updates to the car. It wraps libiAP2Link imports only; every message still
- * reaches the stock handler, which drops 0x52xx itself.
- *
- * The same bridge carries the iPhone's battery (iAP2 power 0xAE00-0xAE02),
- * which the stock tables leave out as well: the phone Identify gets
- * StartPowerUpdates/StopPowerUpdates and PowerUpdate. Once the car has asked
- * for power updates, the phone gets a StartPowerUpdates of its own for
- * BatteryChargingState (5) and BatteryChargeLevel (6) only, also replayed to a
- * new phone link. The phone's PowerUpdate goes to the car with those two
- * parameters only; current-draw values would describe the phone's USB power,
- * which the car does not supply here. A phone that rejects the Identify loses
- * the battery first, the route guidance only if it rejects again. */
-#ifndef CLUSTER_RGD
-#define CLUSTER_RGD 1
-#endif
-#define RGD_OFF_FILE "/mnt/UDISK/cluster_rgd.off"
-#ifndef CLUSTER_PWR
-#define CLUSTER_PWR 1
-#endif
-#define PWR_OFF_FILE "/mnt/UDISK/cluster_battery.off"
-
-#define IAP_ID_START       0x1d00
-#define IAP_ID_INFO        0x1d01
-#define IAP_ID_REJECTED    0x1d03
-#define RGD_START          0x5200
-#define RGD_UPDATE         0x5201
-#define RGD_MANEUVER       0x5202
-#define RGD_STOP           0x5203
-#define RGD_LANE           0x5204
-#define PWR_START          0xae00         /* StartPowerUpdates */
-#define PWR_UPDATE         0xae01        /* PowerUpdate */
-#define PWR_STOP           0xae02          /* StopPowerUpdates */
-#define PWR_CHARGING_STATE 5     /* enum u8: 0 disabled, 1 charging, 2 charged */
-#define PWR_CHARGE_LEVEL   6       /* u16 percent */
-#define ID_SENT_BY_ACC     6         /* Identify list: messages the accessory sends */
-#define ID_RECV_BY_ACC     7         /* Identify list: messages the accessory receives */
-#define ID_RGD_COMPONENT   0x1e
-#define RGD_COMP_CAP       512
-#define RGD_START_CAP      256
-#define IAP_MSG_CAP        65535u
-#define ID_ADDED_IDS       8           /* at most 2 + 2 sent and 3 + 1 received */
-#define ID_OUT_CAP         (4096 + RGD_COMP_CAP + 2 * ID_ADDED_IDS)   /* stock builds the Identify in 4 KiB */
-#define RGD_LOG_EVERY      500
-#define PWR_MSG_CAP        64
-
-typedef int (*iap_ready_fn)(void *link, uint8_t *data, uint32_t len, uint8_t session);
-typedef int (*iap_send_fn)(void *link, const uint8_t *data, uint32_t len, uint8_t session, void *ctx, void *done);
-/* libiAP2Link v129: type 1 = device link (car, via iAP2LinkRunLoopCreateDevice),
- * 0 = accessory link (phone). The data callback is the sixth argument for both. */
-typedef void *(*iap_rl_create_fn)(int type, void *ctx, void *syn, void *send, void *send2, iap_ready_fn ready,
-                                  void *connected, void *detect, int validate, int max_packets, void *buf);
-
-static iap_rl_create_fn r_rl_create;
-static iap_send_fn r_queue_send;
-static iap_ready_fn r_car_ready, r_phone_ready;  /* iap2_dev_recv_data, CarPlayIAP2Session::iAP2LinkDataReadyCB */
-static void (*r_to_car)(const uint8_t *, uint32_t, int);  /* iap2_send_message_to_proxy_usb */
-static void *const *r_cp_link;                   /* gOverCarplayLink: set after the phone's 0x4E09, NULL at stop */
-static const uint8_t *r_cp_ctrl;                 /* gOverCarPlayCtrlSession */
-
-static pthread_once_t g_rgd_once = PTHREAD_ONCE_INIT;
-static pthread_mutex_t g_rgd_lock = PTHREAD_MUTEX_INITIALIZER;
-static __thread int t_rgd_phone;                 /* inside the stock phone data callback */
-static struct {
-    int off;                                     /* build flag, off file, missing symbol or a phone rejection */
-    uint8_t comp[RGD_COMP_CAP];                  /* car's 0x1E parameter, verbatim */
-    size_t comp_len;
-    uint8_t start[RGD_START_CAP];                /* car's last 0x5200, replayed to a new phone link */
-    size_t start_len;
-    int phone_ok;                                /* the current phone Identify carried the component */
-    unsigned logged, to_car;
-    /* Phone updates can span link packets. Only the phone callback (one stock
-     * run loop thread) touches these. */
-    uint8_t rx[IAP_MSG_CAP];
-    uint32_t rx_have, rx_want;
-    uint8_t rx_session;
-} g_rgd;
-static struct {
-    int off;                                     /* build flag, off file, missing symbol or a phone rejection */
-    int phone_ok;                                /* the current phone Identify carried the power messages */
-    int car_wants;                               /* the car sent StartPowerUpdates in its current session */
-    int level, state;                            /* last values relayed, -1 = none yet */
-    unsigned to_car, dropped;
-} g_pwr = {.level = -1, .state = -1};
-
-static unsigned be16(const uint8_t *p) {
-    return (unsigned)p[0] << 8 | p[1];
-}
-static void put_be16(uint8_t *p, unsigned v) {
-    p[0] = (uint8_t)(v >> 8);
-    p[1] = (uint8_t)v;
-}
-
-/* ID of one complete iAP2 control message (0x4040, BE16 length, BE16 ID), else 0. */
-static unsigned iap_msg_id(const uint8_t *m, uint32_t n) {
-    if (!m || n < 6 || m[0] != 0x40 || m[1] != 0x40 || be16(m + 2) != n) return 0;
-    return be16(m + 4);
-}
-
-/* Parameter `id` of a well-formed message, header included; NULL otherwise. */
-static const uint8_t *iap_param(const uint8_t *m, size_t n, unsigned id, size_t *len) {
-    size_t off = 6;
-    while (off + 4 <= n) {
-        size_t pl = be16(m + off);
-        if (pl < 4 || off + pl > n) return NULL;
-        if (be16(m + off + 2) == id) {
-            *len = pl;
-            return m + off;
-        }
-        off += pl;
-    }
-    return NULL;
-}
-
-static int list_has(const uint8_t *p, size_t pl, unsigned id) {
-    size_t i;
-    for (i = 4; i + 2 <= pl; i += 2)
-        if (be16(p + i) == id) return 1;
-    return 0;
-}
-
-/* The phone Identify `m` plus, written to `out`: the car's route guidance
- * component and message IDs when `comp_len` is set, the power message IDs when
- * `power` is set. 0 sends the stock Identify unchanged. */
-static size_t bridge_patch_identify(const uint8_t *m, size_t n, const uint8_t *comp, size_t comp_len, int power,
-                                    uint8_t *out, size_t cap) {
-    uint16_t sent[4], recv[4];
-    size_t nsent = 0, nrecv = 0, off = 6, o = 6, i;
-    int lists = 0, rgd = comp_len >= 4;
-    if (n > IAP_MSG_CAP || !out || iap_msg_id(m, (uint32_t)n) != IAP_ID_INFO || (!rgd && !power)) return 0;
-    if (!rgd) comp_len = 0;
-    if (rgd && !comp) return 0;
-    if (rgd) {
-        sent[nsent++] = RGD_START;
-        sent[nsent++] = RGD_STOP;
-        recv[nrecv++] = RGD_UPDATE;
-        recv[nrecv++] = RGD_MANEUVER;
-        recv[nrecv++] = RGD_LANE;
-    }
-    if (power) {
-        sent[nsent++] = PWR_START;
-        sent[nsent++] = PWR_STOP;
-        recv[nrecv++] = PWR_UPDATE;
-    }
-    if (comp_len > IAP_MSG_CAP || cap < 6) return 0;
-    if (n + comp_len + 2 * ID_ADDED_IDS > cap || n + comp_len + 2 * ID_ADDED_IDS > IAP_MSG_CAP) return 0;
-    memcpy(out, m, 6);
-    while (off < n) {
-        const uint16_t *add = NULL;
-        size_t nadd = 0, pl, grown;
-        unsigned id;
-        if (off + 4 > n) return 0;
-        pl = be16(m + off);
-        id = be16(m + off + 2);
-        if (pl < 4 || off + pl > n || id == ID_RGD_COMPONENT) return 0;
-        if (id == ID_SENT_BY_ACC) {
-            if ((lists & 1) || (pl & 1)) return 0;
-            add = sent;
-            nadd = nsent;
-            lists |= 1;
-        }
-        if (id == ID_RECV_BY_ACC) {
-            if ((lists & 2) || (pl & 1)) return 0;
-            add = recv;
-            nadd = nrecv;
-            lists |= 2;
-        }
-        if (pl > cap - o || pl > IAP_MSG_CAP - o) return 0;
-        memcpy(out + o, m + off, pl);
-        for (grown = pl, i = 0; i < nadd; ++i)
-            if (!list_has(m + off, pl, add[i])) {
-                if (grown + 2 > cap - o || grown + 2 > IAP_MSG_CAP - o || grown + 2 > 0xffffu) return 0;
-                put_be16(out + o + grown, add[i]);
-                grown += 2;
-            }
-        put_be16(out + o, (unsigned)grown);
-        o += grown;
-        off += pl;
-    }
-    if (lists != 3) return 0;
-    if (comp_len > cap - o || comp_len > IAP_MSG_CAP - o) return 0;
-    if (comp_len) memcpy(out + o, comp, comp_len);
-    o += comp_len;
-    put_be16(out + 2, (unsigned)o);
-    return o;
-}
-
-static int rgd_send_phone(const uint8_t *m, size_t n) {
-    void *link = r_cp_link ? *r_cp_link : NULL;
-    if (!link || !r_queue_send) return 0;
-    r_queue_send(link, m, (uint32_t)n, *r_cp_ctrl, NULL, NULL);
-    return 1;
-}
-
-static void rgd_car_identify(const uint8_t *m, uint32_t n) {
-    size_t pl = 0;
-    const uint8_t *p = iap_param(m, n, ID_RGD_COMPONENT, &pl);
-    unsigned cid = 0;
-    if (p && pl > RGD_COMP_CAP) p = NULL;
-    if (p && pl >= 10 && be16(p + 4) == 6 && be16(p + 6) == 0) cid = be16(p + 8);
-    pthread_mutex_lock(&g_rgd_lock);
-    g_rgd.comp_len = p ? pl : 0;
-    if (p) memcpy(g_rgd.comp, p, pl);
-    g_rgd.start_len = 0;
-    pthread_mutex_unlock(&g_rgd_lock);
-    if (p)
-        dlog("rgd car component=0x%04x len=%u", cid, (unsigned)pl);
-    else
-        dlog("rgd car Identify has no route guidance component");
-}
-
-/* Car start/stop: cached for the next phone link, sent to a phone that
- * accepted the component. */
-static void rgd_car_route(unsigned id, const uint8_t *m, uint32_t n) {
-    int send;
-    pthread_mutex_lock(&g_rgd_lock);
-    g_rgd.start_len = 0;
-    if (id == RGD_START && n <= RGD_START_CAP) {
-        memcpy(g_rgd.start, m, n);
-        g_rgd.start_len = n;
-    }
-    send = g_rgd.phone_ok && !g_rgd.off;
-    pthread_mutex_unlock(&g_rgd_lock);
-    send = send && rgd_send_phone(m, n);
-    dlog("rgd car 0x%04x %s", id, send ? "to phone" : "kept for the phone");
-}
-
-static void rgd_replay_start(void) {
-    uint8_t m[RGD_START_CAP];
-    size_t n;
-    pthread_mutex_lock(&g_rgd_lock);
-    n = g_rgd.phone_ok && !g_rgd.off ? g_rgd.start_len : 0;
-    memcpy(m, g_rgd.start, n);
-    pthread_mutex_unlock(&g_rgd_lock);
-    if (n && rgd_send_phone(m, n)) dlog("rgd car 0x%04x replayed to the new phone link", RGD_START);
-}
-
-static void rgd_to_car(const uint8_t *m, uint32_t n, unsigned id) {
-    unsigned bit = 1u << (id - RGD_START);
-    int off;
-    pthread_mutex_lock(&g_rgd_lock);
-    off = g_rgd.off;
-    pthread_mutex_unlock(&g_rgd_lock);
-    if (off) return;
-    r_to_car(m, n, 0);
-    ++g_rgd.to_car;
-    if (!(g_rgd.logged & bit) || g_rgd.to_car % RGD_LOG_EVERY == 0) {
-        g_rgd.logged |= bit;
-        dlog("rgd phone 0x%04x len=%u to car (total %u)", id, (unsigned)n, g_rgd.to_car);
-    }
-}
-
-/* Our StartPowerUpdates (battery state and level only) or StopPowerUpdates. */
-static size_t pwr_request(int start, uint8_t *m) {
-    size_t n = 6;
-    m[0] = m[1] = 0x40;
-    put_be16(m + 4, start ? PWR_START : PWR_STOP);
-    if (start) {
-        put_be16(m + n, 4);
-        put_be16(m + n + 2, PWR_CHARGING_STATE);
-        n += 4;
-        put_be16(m + n, 4);
-        put_be16(m + n + 2, PWR_CHARGE_LEVEL);
-        n += 4;
-    }
-    put_be16(m + 2, (unsigned)n);
-    return n;
-}
-
-static int pwr_send_phone(int start) {
-    uint8_t m[PWR_MSG_CAP];
-    return rgd_send_phone(m, pwr_request(start, m));
-}
-
-/* A new car session has not asked for power updates yet. */
-static void pwr_car_identify(void) {
-    pthread_mutex_lock(&g_rgd_lock);
-    g_pwr.car_wants = 0;
-    pthread_mutex_unlock(&g_rgd_lock);
-}
-
-/* Car StartPowerUpdates/StopPowerUpdates: remembered for the next phone link,
- * passed on as a battery-only request to a phone that accepted the messages. */
-static void pwr_car_power(unsigned id) {
-    int start = id == PWR_START, send;
-    pthread_mutex_lock(&g_rgd_lock);
-    g_pwr.car_wants = start;
-    send = g_pwr.phone_ok && !g_pwr.off;
-    pthread_mutex_unlock(&g_rgd_lock);
-    send = send && pwr_send_phone(start);
-    dlog("pwr car 0x%04x %s", id, send ? "to phone (battery only)" : "kept for the phone");
-}
-
-static void pwr_replay_start(void) {
-    int send;
-    pthread_mutex_lock(&g_rgd_lock);
-    send = g_pwr.car_wants && g_pwr.phone_ok && !g_pwr.off;
-    pthread_mutex_unlock(&g_rgd_lock);
-    if (send && pwr_send_phone(1)) dlog("pwr StartPowerUpdates (battery only) sent to the new phone link");
-}
-
-/* PowerUpdate `m` cut to BatteryChargingState and BatteryChargeLevel, written to
- * `out`; 0 when it carries neither. */
-static size_t pwr_battery_only(const uint8_t *m, size_t n, uint8_t *out, size_t cap, int *state, int *level) {
-    size_t off = 6, o = 6;
-    *state = *level = -1;
-    if (iap_msg_id(m, (uint32_t)n) != PWR_UPDATE || cap < 6) return 0;
-    while (off + 4 <= n) {
-        size_t pl = be16(m + off);
-        unsigned id = be16(m + off + 2);
-        if (pl < 4 || off + pl > n) return 0;
-        if ((id == PWR_CHARGING_STATE && pl == 5) || (id == PWR_CHARGE_LEVEL && pl == 6)) {
-            if (o + pl > cap) return 0;
-            memcpy(out + o, m + off, pl);
-            o += pl;
-            if (id == PWR_CHARGING_STATE)
-                *state = m[off + 4];
-            else
-                *level = (int)be16(m + off + 4);
-        }
-        off += pl;
-    }
-    if (off != n || o == 6) return 0;
-    out[0] = out[1] = 0x40;
-    put_be16(out + 2, (unsigned)o);
-    put_be16(out + 4, PWR_UPDATE);
-    return o;
-}
-
-static void pwr_to_car(const uint8_t *m, uint32_t n) {
-    uint8_t out[PWR_MSG_CAP];
-    int state, level, want, changed;
-    size_t o;
-    pthread_mutex_lock(&g_rgd_lock);
-    want = g_pwr.car_wants && !g_pwr.off;
-    pthread_mutex_unlock(&g_rgd_lock);
-    o = want ? pwr_battery_only(m, n, out, sizeof out, &state, &level) : 0;
-    if (!o) {
-        if (g_pwr.dropped++ == 0)
-            dlog("pwr phone PowerUpdate len=%u dropped (%s)", (unsigned)n,
-                 want ? "no battery parameters" : "the car has not asked");
-        return;
-    }
-    r_to_car(out, (uint32_t)o, 0);
-    ++g_pwr.to_car;
-    changed = (state >= 0 && state != g_pwr.state) || (level >= 0 && level != g_pwr.level);
-    if (state >= 0) g_pwr.state = state;
-    if (level >= 0) g_pwr.level = level;
-    if (changed || g_pwr.to_car == 1)
-        dlog("pwr phone PowerUpdate level=%d state=%d len=%u -> %u to car (total %u)", g_pwr.level, g_pwr.state,
-             (unsigned)n, (unsigned)o, g_pwr.to_car);
-}
-
-static void bridge_to_car(const uint8_t *m, uint32_t n, unsigned id) {
-    if (id == PWR_UPDATE)
-        pwr_to_car(m, n);
-    else
-        rgd_to_car(m, n, id);
-}
-
-/* Phone updates, reassembled like the stock handler does: a packet that starts
- * with 0x4040 opens a message, the rest of it follows on the same session. */
-static void rgd_phone_update(const uint8_t *d, uint32_t n, uint8_t session) {
-    if (!d || !n) return;
-    while (n > 0) {
-        if (g_rgd.rx_want) {
-            uint32_t take;
-            if (session != g_rgd.rx_session) return;
-            take = g_rgd.rx_want - g_rgd.rx_have;
-            if (take > n) take = n;
-            memcpy(g_rgd.rx + g_rgd.rx_have, d, take);
-            g_rgd.rx_have += take;
-            d += take;
-            n -= take;
-            if (g_rgd.rx_have == g_rgd.rx_want) {
-                g_rgd.rx_want = 0;
-                bridge_to_car(g_rgd.rx, g_rgd.rx_have, be16(g_rgd.rx + 4));
-            }
-            continue;
-        }
-        if (n < 6 || d[0] != 0x40 || d[1] != 0x40) return;
-        {
-            unsigned want = be16(d + 2), id = be16(d + 4);
-            int mine = id == RGD_UPDATE || id == RGD_MANEUVER || id == RGD_LANE || id == PWR_UPDATE;
-            if (want < 6) return;
-            if (n >= want) {
-                if (mine) bridge_to_car(d, want, id);
-                d += want;
-                n -= want;
-                continue;
-            }
-            if (!mine) return;
-            memcpy(g_rgd.rx, d, n);
-            g_rgd.rx_have = n;
-            g_rgd.rx_want = want;
-            g_rgd.rx_session = session;
-            return;
-        }
-    }
-}
-
-static int rgd_car_ready(void *link, uint8_t *data, uint32_t len, uint8_t session) {
-    unsigned id = iap_msg_id(data, len);
-    if (id == IAP_ID_INFO) {
-        rgd_car_identify(data, len);
-        pwr_car_identify();
-    } else if (id == RGD_START || id == RGD_STOP)
-        rgd_car_route(id, data, len);
-    else if (id == PWR_START || id == PWR_STOP)
-        pwr_car_power(id);
-    return r_car_ready(link, data, len, session);
-}
-
-static int rgd_phone_ready(void *link, uint8_t *data, uint32_t len, uint8_t session) {
-    unsigned id = iap_msg_id(data, len);
-    void *before = r_cp_link ? *r_cp_link : NULL;
-    int rc;
-    if (id == IAP_ID_START) {
-        pthread_mutex_lock(&g_rgd_lock);
-        g_rgd.phone_ok = g_pwr.phone_ok = 0;
-        g_rgd.logged = 0;
-        g_pwr.to_car = g_pwr.dropped = 0;
-        g_pwr.level = g_pwr.state = -1;
-        pthread_mutex_unlock(&g_rgd_lock);
-        g_rgd.rx_want = 0;
-    } else if (id == IAP_ID_REJECTED) {
-        /* The battery goes first: it is the newer and less proven addition. */
-        int pwr, rgd;
-        pthread_mutex_lock(&g_rgd_lock);
-        pwr = g_pwr.phone_ok;
-        rgd = g_rgd.phone_ok && !pwr;
-        if (pwr) g_pwr.off = 1;
-        if (rgd) g_rgd.off = 1;
-        g_rgd.phone_ok = g_pwr.phone_ok = 0;
-        pthread_mutex_unlock(&g_rgd_lock);
-        dlog("rgd phone rejected the Identify%s", pwr   ? "; battery off until restart"
-                                                  : rgd ? "; route guidance off until restart"
-                                                        : "");
-    }
-    rgd_phone_update(data, len, session);
-    t_rgd_phone = 1;
-    rc = r_phone_ready(link, data, len, session);
-    t_rgd_phone = 0;
-    if (!before && r_cp_link && *r_cp_link) {
-        rgd_replay_start();
-        pwr_replay_start();
-    }
-    return rc;
-}
-
-void *iAP2LinkRunLoopCreate(int type, void *ctx, void *syn, void *send, void *send2, iap_ready_fn ready,
-                            void *connected, void *detect, int validate, int max_packets, void *buf);
-int iAP2LinkQueueSendData(void *link, const uint8_t *data, uint32_t len, uint8_t session, void *ctx, void *done);
-
-static void rgd_bind(void) {
-    *(void **)&r_rl_create = next_hook("iAP2LinkRunLoopCreate", (uintptr_t)iAP2LinkRunLoopCreate);
-    *(void **)&r_queue_send = next_hook("iAP2LinkQueueSendData", (uintptr_t)iAP2LinkQueueSendData);
-    *(void **)&r_car_ready = dlsym_plain(RTLD_DEFAULT, "iap2_dev_recv_data");
-    *(void **)&r_phone_ready =
-        dlsym_plain(RTLD_DEFAULT, "_ZN18CarPlayIAP2Session19iAP2LinkDataReadyCBEP11iAP2Link_stPhjh");
-    *(void **)&r_to_car = dlsym_plain(RTLD_DEFAULT, "iap2_send_message_to_proxy_usb");
-    r_cp_link = dlsym_plain(RTLD_DEFAULT, "gOverCarplayLink");
-    r_cp_ctrl = dlsym_plain(RTLD_DEFAULT, "gOverCarPlayCtrlSession");
-    {
-        int missing = !r_queue_send || !r_car_ready || !r_phone_ready || !r_to_car || !r_cp_link || !r_cp_ctrl;
-        g_rgd.off = !CLUSTER_RGD || disabled() || flag(RGD_OFF_FILE) || missing;
-        g_pwr.off = !CLUSTER_PWR || disabled() || flag(PWR_OFF_FILE) || missing;
-    }
-    dlog("rgd bridge %s battery %s create=%d send=%d car=%d phone=%d", g_rgd.off ? "off" : "on",
-         g_pwr.off ? "off" : "on", r_rl_create != 0, r_queue_send != 0, r_car_ready != 0, r_phone_ready != 0);
-}
-
-void *iAP2LinkRunLoopCreate(int type, void *ctx, void *syn, void *send, void *send2, iap_ready_fn ready,
-                            void *connected, void *detect, int validate, int max_packets, void *buf) {
-    int on;
-    pthread_once(&g_rgd_once, rgd_bind);
-    if (!r_rl_create) return NULL;
-    on = !g_rgd.off || !g_pwr.off;
-    if (on && ready && ready == r_car_ready)
-        ready = rgd_car_ready;
-    else if (on && ready && ready == r_phone_ready)
-        ready = rgd_phone_ready;
-    return r_rl_create(type, ctx, syn, send, send2, ready, connected, detect, validate, max_packets, buf);
-}
-
-int iAP2LinkQueueSendData(void *link, const uint8_t *data, uint32_t len, uint8_t session, void *ctx, void *done) {
-    static uint8_t out[ID_OUT_CAP];   /* phone run loop thread only (t_rgd_phone) */
-    pthread_once(&g_rgd_once, rgd_bind);
-    if (!r_queue_send) return 0;
-    if (t_rgd_phone && iap_msg_id(data, len) == IAP_ID_INFO) {
-        size_t n, comp_len;
-        int power;
-        pthread_mutex_lock(&g_rgd_lock);
-        comp_len = g_rgd.off ? 0 : g_rgd.comp_len;
-        power = !g_pwr.off;
-        n = bridge_patch_identify(data, len, g_rgd.comp, comp_len, power, out, sizeof out);
-        g_rgd.phone_ok = n != 0 && comp_len >= 4;
-        g_pwr.phone_ok = n != 0 && power;
-        pthread_mutex_unlock(&g_rgd_lock);
-        if (n) {
-            dlog("rgd phone Identify%s%s %u -> %u bytes", comp_len >= 4 ? " +route guidance" : "",
-                 power ? " +battery" : "", (unsigned)len, (unsigned)n);
-            return r_queue_send(link, out, (uint32_t)n, session, ctx, done);
-        }
-        dlog("rgd phone Identify unchanged (%s)", g_rgd.off && g_pwr.off ? "bridge off"
-                                                  : comp_len || power    ? "unexpected layout"
-                                                                         : "no car component");
-    }
-    return r_queue_send(link, data, len, session, ctx, done);
 }
 
 __attribute__((constructor)) static void init(void) {
