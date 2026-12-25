@@ -6,7 +6,7 @@
 /* CPAA v129: BT up (0x531) stops the one-shot reconnect timer. BT down
  * (0x533) only refreshes Bonjour, even if CarPlay never got a session. */
 enum { USB_SWITCH = 0x433, USB_SWITCH_ALT = 0x434, VIDEO_START = 0x464, CP_CREATED = 0x4c7, BT_DOWN = 0x533 };
-enum { BT_TIMER = 8640, BT_PROXY = 8760, BT_FIRST_RETRY_MS = 1000, BT_RETRY_MS = 3000 };
+enum { BT_TIMER = 8640, BT_PROXY = 8760, BT_FIRST_RETRY_MS = 3000, BT_RETRY_MS = 8000 };
 static pthread_once_t bt_once = PTHREAD_ONCE_INIT;
 static unsigned (*event_type)(void *);
 static void (*timer_start)(void *, int), (*bt_start)(void *, int);
@@ -66,8 +66,7 @@ unsigned proxy_event_type(void *event) {
     return type;
 }
 
-/* Only cap the native reconnect backoff. Keep shorter initial delays and
- * let the native owner check readiness and select the saved address. */
+/* Keep native HFP attempts from overlapping while still bounding long backoff. */
 void proxy_timer_start(void *timer, int ms) {
     pthread_once(&bt_once, bt_bind);
     if (retry_site && ms > BT_RETRY_MS && (uintptr_t)__builtin_return_address(0) == retry_site) {
