@@ -180,6 +180,7 @@ static int g_rx_active; /* current g_rx_gen receiver accepted peer and polls car
 static unsigned g_hu_gen;
 
 /* ---- logging ----------------------------------------------------------- */
+#if CLUSTER_DIAG
 CLUSTER_INTERNAL void dlog(const char *fmt, ...) {
     char b[256], line[288];
     va_list ap;
@@ -196,6 +197,7 @@ CLUSTER_INTERNAL void dlog(const char *fmt, ...) {
     }
     close(fd);
 }
+#endif
 
 CLUSTER_INTERNAL int flag(const char *path) {
     return access(path, F_OK) == 0;
@@ -1099,11 +1101,12 @@ static int wait_writable_until(int fd, int64_t deadline) {
         if (pr < 0 && errno == EINTR) continue;
         if (pr < 0) return -1;
         if (pr == 0) return 0;
-        return (pf.revents & POLLOUT) ? 1 : -1;
+        if (pf.revents & POLLOUT) return 1;
+        errno = EIO;
+        return -1;
     }
 }
 
-/* Frames share one absolute deadline. Config writes allow 2 s per stall. */
 static int send_packet(int fd, const ScreenHeader *h, const uint8_t *body, int64_t deadline) {
     struct iovec vec[] = {{(void *)h, sizeof *h}, {(void *)body, h->bodySize}};
     struct msghdr msg = {.msg_iov = vec, .msg_iovlen = h->bodySize ? 2 : 1};
@@ -1112,15 +1115,24 @@ static int send_packet(int fd, const ScreenHeader *h, const uint8_t *body, int64
     while (msg.msg_iovlen) {
         struct iovec *v = msg.msg_iov;
         int64_t now = monotonic_ms();
+        ssize_t w;
         if (now < 0 || (deadline && now >= deadline)) return -1;
-        ssize_t w = r_sendmsg ? r_sendmsg(fd, &msg, flags) : send(fd, v->iov_base, v->iov_len, flags);
+        w = r_sendmsg ? r_sendmsg(fd, &msg, flags) : send(fd, v->iov_base, v->iov_len, flags);
         if (w < 0 && errno == EINTR) continue;
         if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            int writable;
             if (!stall) stall = deadline ? deadline : now + 2000;
-            if (wait_writable_until(fd, stall) != 1) return -1;
+            writable = wait_writable_until(fd, stall);
+            if (writable != 1) {
+                if (!writable) errno = ETIMEDOUT;
+                return -1;
+            }
             continue;
         }
-        if (w <= 0) return -1;
+        if (w <= 0) {
+            if (!w) errno = EPIPE;
+            return -1;
+        }
         stall = 0;
         while (msg.msg_iovlen && (size_t)w >= v->iov_len) {
             w -= v->iov_len;
@@ -1673,8 +1685,7 @@ static int relay_frame(unsigned rx_gen, int *thread_attached, ScreenHeader *h, u
         if (!*thread_attached) {                /* socket reused across an iPhone 111 reconnect */
             *thread_attached = 1;
             want_kf = 1;
-            if (cfg && cfg_len &&
-                send_packet(g_relay.fd, cfg_hdr, cfg, 0) != 0) {
+            if (cfg && cfg_len && send_packet(g_relay.fd, cfg_hdr, cfg, 0) != 0) {
                 g_relay.err++;
                 relay_drop_locked(1);
                 dlog("head-unit config replay failed; relay waits for the next head-unit SETUP");
@@ -1693,9 +1704,10 @@ static int relay_frame(unsigned rx_gen, int *thread_attached, ScreenHeader *h, u
         int64_t deadline = now >= 0 ? now + HU_WRITE_MS : -1;
         int writable = deadline >= 0 ? wait_writable_until(g_relay.fd, deadline) : -1;
         if (writable < 0) {
+            int write_errno = errno;
             g_relay.err++;
             relay_drop_locked(1);
-            dlog("head-unit write deadline failed; relay waits for the next head-unit SETUP");
+            dlog("head-unit write readiness failed errno=%d; relay waits for the next head-unit SETUP", write_errno);
         } else if (writable) {
             const int sealed = paired ? seal_car_frame(h, body)
                                       : g_relay.enc && r_ctr_update(&g_relay.ctx, body, h->bodySize, body) == 0;
@@ -1705,10 +1717,12 @@ static int relay_frame(unsigned rx_gen, int *thread_attached, ScreenHeader *h, u
                 pthread_mutex_unlock(&g_relay_lock);
                 return 0;
             }
-            if (send_packet(g_relay.fd, h, body, deadline) != 0) {
+            if (send_packet(g_relay.fd, h, body, 0) != 0) {
+                int send_errno = errno;
                 g_relay.err++;
                 relay_drop_locked(1);
-                dlog("head-unit send failed; relay waits for the next head-unit SETUP (err=%lu)", g_relay.err);
+                dlog("head-unit send failed errno=%d; relay waits for the next head-unit SETUP (err=%lu)",
+                     send_errno, g_relay.err);
             } else {
                 g_relay.relayed++;
                 g_relay.backlog = 0;

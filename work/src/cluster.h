@@ -45,7 +45,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if CLUSTER_DIAG
 CLUSTER_INTERNAL void dlog(const char *fmt, ...);
+#else
+static inline void dlog(const char *fmt, ...) {
+    (void)fmt;
+}
+#endif
 CLUSTER_INTERNAL int flag(const char *path);
 CLUSTER_INTERNAL int disabled(void);
 CLUSTER_INTERNAL int64_t monotonic_ms(void);

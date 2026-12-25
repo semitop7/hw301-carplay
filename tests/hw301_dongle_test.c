@@ -468,6 +468,83 @@ static void test_paired_stream111(void) {
     t_release(req);
     t_release(root);
 }
+struct relay_reader {
+    int fd;
+    uint8_t *data;
+    size_t len;
+    int result;
+};
+static void *read_relay_after_pause(void *context) {
+    struct relay_reader *reader = context;
+    size_t off = 0;
+    usleep(100000);
+    while (off < reader->len) {
+        struct pollfd pf = {reader->fd, POLLIN, 0};
+        ssize_t n;
+        if (poll(&pf, 1, 3000) != 1) {
+            reader->result = -1;
+            return NULL;
+        }
+        n = recv(reader->fd, reader->data + off, reader->len - off, 0);
+        if (n <= 0) {
+            reader->result = -1;
+            return NULL;
+        }
+        off += (size_t)n;
+    }
+    return NULL;
+}
+static int ctr_identity(void *context, const void *src, size_t len, void *dst) {
+    (void)context;
+    if (src != dst) memmove(dst, src, len);
+    return 0;
+}
+static void test_relay_backpressure(void) {
+    const size_t body_len = 512 * 1024;
+    const size_t wire_len = sizeof(ScreenHeader) + body_len;
+    int fds[2], send_buffer = 4096, attached = 1;
+    int (*old_ctr_update)(void *, const void *, size_t, void *) = r_ctr_update;
+    unsigned old_for_gen = g_relay.for_gen;
+    unsigned long old_relayed = g_relay.relayed, old_err = g_relay.err, old_dropped = g_relay.dropped;
+    int old_enc = g_relay.enc, old_dead = g_relay.dead, old_backlog = g_relay.backlog;
+    int old_nokey_logged = g_relay.nokey_logged, old_paired = car_paired;
+    uint8_t *body = malloc(body_len), *wire = malloc(wire_len);
+    ScreenHeader h = {.bodySize = body_len};
+    struct relay_reader reader;
+    pthread_t thread;
+    assert(g_relay.fd < 0 && !g_relay.enc);
+    assert(body && wire && !socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    assert(!setsockopt(fds[0], SOL_SOCKET, SO_SNDBUF, &send_buffer, sizeof send_buffer));
+    memset(body, 0x5a, body_len);
+    reader = (struct relay_reader){.fd = fds[1], .data = wire, .len = wire_len};
+    g_relay.fd = fds[0];
+    g_relay.enc = 1;
+    g_relay.for_gen = g_hu_gen;
+    g_relay.dead = 0;
+    g_relay.relayed = g_relay.err = g_relay.dropped = 0;
+    car_paired = 0;
+    r_ctr_update = ctr_identity;
+    assert(!pthread_create(&thread, NULL, read_relay_after_pause, &reader));
+    relay_frame(g_rx_gen, &attached, &h, body, NULL, NULL, 0);
+    assert(g_relay.relayed == 1 && g_relay.err == 0 && g_relay.fd == fds[0]);
+    assert(!pthread_join(thread, NULL) && !reader.result);
+    assert(!memcmp(wire, &h, sizeof h) && !memcmp(wire + sizeof h, body, body_len));
+    g_relay.fd = -1;
+    g_relay.enc = old_enc;
+    g_relay.for_gen = old_for_gen;
+    g_relay.dead = old_dead;
+    g_relay.relayed = old_relayed;
+    g_relay.err = old_err;
+    g_relay.dropped = old_dropped;
+    g_relay.backlog = old_backlog;
+    g_relay.nokey_logged = old_nokey_logged;
+    car_paired = old_paired;
+    r_ctr_update = old_ctr_update;
+    close(fds[0]);
+    close(fds[1]);
+    free(wire);
+    free(body);
+}
 static int verify_error;
 static void cc_init(void *c, const uint8_t *k, const uint8_t *n) {
     (void)c;
@@ -1439,6 +1516,7 @@ int main(void) {
     test_native_setup();
     test_car_setup_recovery();
     test_paired_stream111();
+    test_relay_backpressure();
     test_stream111_stall();
     test_phone_lifecycle();
     test_phone_setup_failures();
