@@ -5,7 +5,7 @@ This project is a fork of the `dongle/hw301` directory from [kamgurgul/mib2q-car
 ## Overview
 
 This firmware lets the **HW301** wireless CarPlay adapter relay the main screen
-(Stream 110) and a separate instrument cluster map (Stream 111). Use **v1182**
+(Stream 110) and a separate instrument cluster map (Stream 111). Use **v1184**
 for everyday use or **v1185** for navigation diagnostics. Both build on upstream v1180.
 
 ## Compatibility
@@ -15,7 +15,7 @@ This repository contains dongle firmware only. The head unit must support the se
 
 | Head unit | Setup | In-car verification |
 |---|---|---|
-| PSA NAC with Visteon cluster | Patch 06 with cluster video enabled | The cluster map works over paired USB with v1182. |
+| PSA NAC with Visteon cluster | Patch 06 with cluster video enabled | The cluster map was verified over paired USB with v1182. |
 | Audi MHI2Q with Virtual Cockpit | [Upstream installation](https://github.com/kamgurgul/mib2q-carplay/blob/v1.7/docs/deploy/hw301-dongle.md) with Cluster video ON | Upstream reported success with v1180. This fork has not been tested on Audi. |
 
 ## Features
@@ -29,15 +29,16 @@ This repository contains dongle firmware only. The head unit must support the se
 
 ## Firmware versions
 
-The first three rows are builds of this fork. The other rows document
+The first four rows are builds of this fork. The other rows document
 [upstream releases](https://github.com/kamgurgul/mib2q-carplay/releases).
 Each rebuild gets a new timestamp in `/clbuild.txt`. The stock APP version stays at 129.
 
 | image | marker | what |
 |---|---|---|
+| v1184 | `v1184-20261225134442` | Fixes frozen navigation hints and Bluetooth retry issues; includes a global refactor and optimizations. |
+| v1185 | `v1185-20261224210552` | **same version as v1184** Route Guidance tracing (`build_dual.sh optA`). |
 | v1182 | `v1182-20261224113837` | Automatic USB transport selection for Stream 111. Paired sessions (including PSA NAC) use ChaCha20-Poly1305. Unpaired sessions keep AES-CTR. |
-| v1185 | `v1185-20261224210552` | Bluetooth reconnect retries, a two-packet USB iAP2 data limit and Route Guidance tracing (`build_dual.sh optA`). |
-| v1183 | `v1183-20261222182807` | Previous diagnostic build with optional H.264 capture |
+| v1183 | `v1183-20261222182807` | **same version as v1182** with optional H.264 capture |
 | v1180 | `v1180-20261129185611` | Upstream base, v1178 plus the battery bridge (iAP2 power 0xAE00-0xAE02, battery level and charging state only). Car-tested (reported 2026-12-03); first car pass 2026-11-29 as v1181. See FINDINGS "Battery bridge" |
 | v1181 | `v1181-20261129185623` | **same version as v1180** with upstream logging |
 | v1178 | `v1178-20261124092549` | v1176 plus the car's current view (`initialViewArea`, `adjacentViewAreas`) in `/info` for a phone that reconnects within a car session ([upstream #68](https://github.com/kamgurgul/mib2q-carplay/issues/68)). Car-tested (reported 2026-11-25) |
@@ -61,7 +62,7 @@ Run from the repository root with Docker running, Python 3 and squashfs-tools
 (`brew install squashfs` on macOS or `apt install squashfs-tools` on Linux).
 
 ```bash
-./work/tools/build_dual.sh release  # work/out/hw301_v1182.tar
+./work/tools/build_dual.sh release  # work/out/hw301_v1184.tar
 ./work/tools/build_dual.sh optA     # work/out/hw301_v1185.tar
 ```
 
@@ -90,7 +91,7 @@ Confirm the device name and `"hwtype":301`. In the same terminal, select the ver
 you built and check the upload plan.
 
 ```bash
-VERSION=1182  # 1185 for diagnostics
+VERSION=1184  # 1185 for diagnostics
 python3 work/tools/flash_local.py "work/out/hw301_v$VERSION.tar" --host "$IP" --version "$VERSION" --dry-run
 ```
 
