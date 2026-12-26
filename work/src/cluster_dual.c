@@ -942,6 +942,30 @@ static int random_cid(uint64_t *cid) {
     return *cid != 0;
 }
 
+static CFRef car_alt(CFRef display, uint64_t cid, void *pair, uint8_t *tx) {
+    CFRef alt = cf_dict_new(0, 0, dict_key_cb, dict_val_cb);
+    if (!alt) return NULL;
+    {
+        CFRef uuid = get_value(display, "uuid");
+        CFRef fps = get_value(display, "maxFPS");
+        cf_dict_set_i64(alt, k_type, TYPE_CLUSTER);
+        if (!set_value(alt, "uuid", uuid)) goto fail;
+        cf_dict_set_i64(alt, k_conn, (int64_t)cid);
+        if (fps && !set_value(alt, "maxFPS", fps)) goto fail;
+    }
+    if (pair) {
+        static const char info[] = "DataStream-Output-Encryption-Key";
+        char salt[48];
+        int n = snprintf(salt, sizeof salt, "DataStream-Salt%llu", (unsigned long long)cid);
+        if (n <= 0 || (size_t)n >= sizeof salt) goto fail;
+        if (car_derive(pair, salt, (size_t)n, info, sizeof info - 1, 32, tx)) goto fail;
+    }
+    return alt;
+fail:
+    if (alt) cf_release(alt);
+    return NULL;
+}
+
 /* Called only for CPAA's HTTP plist serialization. Add 111 to the first screen
  * SETUP. Main-only teardown/re-setup does not own the independent car stream. */
 static CFRef car_request(CFRef request) {
@@ -974,24 +998,9 @@ static CFRef car_request(CFRef request) {
     if (pair && (!car_derive || !car_seal)) goto done;
     out = cf_dict_copy(0, 0, request);
     streams = cf_array_copy(0, 0, streams_of(request));
-    alt = cf_dict_new(0, 0, dict_key_cb, dict_val_cb);
-    if (!out || !streams || !alt) goto fail;
-    if (!random_cid(&cid) || cid == main_cid) goto fail;
-    {
-        CFRef uuid = get_value(display, "uuid");
-        CFRef fps = get_value(display, "maxFPS");
-        cf_dict_set_i64(alt, k_type, TYPE_CLUSTER);
-        if (!set_value(alt, "uuid", uuid)) goto fail;
-        cf_dict_set_i64(alt, k_conn, (int64_t)cid);
-        if (fps && !set_value(alt, "maxFPS", fps)) goto fail;
-    }
-    if (pair) {
-        static const char info[] = "DataStream-Output-Encryption-Key";
-        char salt[48];
-        int n = snprintf(salt, sizeof salt, "DataStream-Salt%llu", (unsigned long long)cid);
-        if (n <= 0 || (size_t)n >= sizeof salt) goto fail;
-        if (car_derive(pair, salt, (size_t)n, info, sizeof info - 1, sizeof tx, tx)) goto fail;
-    }
+    if (!out || !streams || !random_cid(&cid) || cid == main_cid) goto fail;
+    alt = car_alt(display, cid, pair, tx);
+    if (!alt) goto fail;
     cf_array_append(streams, alt);
     cf_dict_set(out, k_streams, streams);
     car_reset_stream();
@@ -1516,12 +1525,144 @@ OSStatus AirPlayReceiverSessionSendCommand(void *session, CFRef request, void *c
     return r_send_cmd(session, request, completion, context);
 }
 
+#if !CLUSTER_KEY_INPUT
+/* One probe per car session. Only the AirPlay queue touches the native client.
+ * Keep the old 111 state until the matching reply supplies a usable port. */
+static struct {
+    unsigned hu, rx;
+    int used;
+    void *msg;
+    uint64_t cid;
+    uint8_t key[32];
+} probe;
+
+static int probe_current(void) { /* g_lock held */
+    return probe.used && probe.hu == g_hu_gen && probe.rx == g_rx_gen && car_paired;
+}
+
+static void probe_reply(void *msg) {
+    /* v129 HTTPMessage layout, as read by CPAAProxyEx at 0x5c7ec. */
+    const uint8_t *m = msg;
+    OSStatus status;
+    uint32_t len;
+    void *body;
+    memcpy(&status, m + 0x8e8, sizeof status);
+    memcpy(&body, m + 0x49c, sizeof body);
+    memcpy(&len, m + 0x4a0, sizeof len);
+    CFRef reply = !status && body && len ? r_plist_read(body, len, &status) : NULL;
+    CFRef sd = reply ? find_stream(reply, TYPE_CLUSTER) : NULL;
+    int64_t port = 0;
+    uint64_t cid = dict_cid(sd);
+    int valid = !status && sd && get_int(sd, "dataPort", 1, 65535, &port);
+    pthread_mutex_lock(&g_relay_lock);
+    pthread_mutex_lock(&g_lock);
+    int accepted = valid && probe_current() && probe.msg == msg && (!cid || cid == probe.cid) &&
+                   g_relay.fd < 0 && !disabled();
+    if (accepted) {
+        g_car_cid = probe.cid;
+        g_car_port = (int)port;
+        memcpy(car_tx_key, probe.key, sizeof car_tx_key);
+        memset(car_tx_nonce, 0, sizeof car_tx_nonce);
+        ++g_hu_gen; /* next frame reconnects, replays configuration and requests IDR */
+    }
+    if (probe.msg == msg) {
+        probe.msg = NULL;
+        wipe_tx(probe.key, sizeof probe.key);
+    }
+    pthread_mutex_unlock(&g_lock);
+    pthread_mutex_unlock(&g_relay_lock);
+    dlog("111 probe reply status=%d bytes=%u port=%d accepted=%d", status, len, (int)port, accepted);
+    if (reply) cf_release(reply);
+}
+
+static void probe_send(void *context) {
+    const char *(*url)(void) = cluster_default_sym("GetRtspURL");
+    OSStatus (*create)(void **, const char *, const char *, CFRef) = cluster_default_sym("CreateHTTPRequestMsgWithPList");
+    OSStatus (*send_msg)(void *, void *) = cluster_default_sym("HTTPClientSendMessage");
+    CFRef display = NULL, req = NULL, streams = NULL, alt = NULL;
+    void *msg = NULL;
+    uint8_t key[32] = {0};
+    uint64_t cid;
+    OSStatus rc = -1;
+    pthread_mutex_lock(&g_lock);
+    unsigned gen = (unsigned)(uintptr_t)context;
+    if (gen == g_hu_gen && probe_current() && g_car_display) display = cf_retain(g_car_display);
+    uint64_t main = g_car_main_cid, old = g_car_cid;
+    pthread_mutex_unlock(&g_lock);
+    if (!display || !url || !create || !send_msg || !r_plist_read || !r_car_client || !*r_car_client ||
+        !r_car_pair || !*r_car_pair || disabled() || !random_cid(&cid) || cid == old || cid == main) goto done;
+    const char *path = url();
+    if (!path) goto done;
+    req = cf_dict_new(0, 0, dict_key_cb, dict_val_cb);
+    streams = cf_array_new(0, 0, array_cb);
+    alt = car_alt(display, cid, *r_car_pair, key);
+    if (!req || !streams || !alt) goto done;
+    cf_array_append(streams, alt);
+    cf_dict_set(req, k_streams, streams);
+    rc = create(&msg, "SETUP", path, req);
+    if (rc || !msg) goto done;
+    void (*completion)(void *) = probe_reply;
+    memcpy((uint8_t *)msg + 0x904, &completion, sizeof completion);
+    pthread_mutex_lock(&g_relay_lock);
+    pthread_mutex_lock(&g_lock);
+    int current = gen == g_hu_gen && probe_current() && g_relay.fd < 0 && *r_car_client;
+    if (current) {
+        probe.cid = cid;
+        probe.msg = msg;
+        memcpy(probe.key, key, sizeof key);
+    }
+    pthread_mutex_unlock(&g_lock);
+    pthread_mutex_unlock(&g_relay_lock);
+    if (!current) { rc = -1; goto done; }
+    rc = send_msg(*r_car_client, msg);
+    if (rc) {
+        pthread_mutex_lock(&g_lock);
+        if (probe.msg == msg) {
+            probe.msg = NULL;
+            wipe_tx(probe.key, sizeof probe.key);
+        }
+        pthread_mutex_unlock(&g_lock);
+    }
+done:
+    dlog("111 probe SETUP send rc=%d gen=%u", rc, gen);
+    wipe_tx(key, sizeof key);
+    if (msg) cf_release(msg);
+    if (alt) cf_release(alt);
+    if (streams) cf_release(streams);
+    if (req) cf_release(req);
+    if (display) cf_release(display);
+}
+
+/* Caller holds g_relay_lock. No timer or extra worker. */
+static void probe_schedule(unsigned hu, unsigned rx) {
+    pthread_mutex_lock(&g_lock);
+    if (!probe.used && hu == g_hu_gen && rx == g_rx_gen && car_paired && g_car_port > 0) {
+        probe.used = 1;
+        probe.hu = hu;
+        probe.rx = rx;
+        void **queue = cluster_default_sym("gAirPlayQueue");
+        void (*enqueue)(void *, void *, void (*)(void *)) = cluster_default_sym("dispatch_async_f");
+        if (queue && *queue && enqueue) {
+            dlog("111 probe queued port=%d tries=%d dead=%d", g_car_port, g_relay.tries, g_relay.dead);
+            enqueue(*queue, (void *)(uintptr_t)hu, probe_send);
+        } else dlog("111 probe queue unavailable");
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+#endif
+
 static void car_reset_impl(int forget_display, int clear_controls) {
     unsigned i;
     pthread_mutex_lock(&g_relay_lock);
     relay_drop_locked(1);
     pthread_mutex_lock(&g_lock);
     ++g_hu_gen;
+#if !CLUSTER_KEY_INPUT
+    if (forget_display) {
+        wipe_tx(probe.key, sizeof probe.key);
+        memset(&probe, 0, sizeof probe);
+    }
+#endif
     clear_pending_car_locked();
     if (forget_display) {
         if (g_car_display) cf_release(g_car_display);
@@ -1737,6 +1878,10 @@ static int relay_frame(unsigned rx_gen, int *thread_attached, ScreenHeader *h, u
             }
         }
     }
+#if !CLUSTER_KEY_INPUT
+    if (paired && have && g_relay.fd < 0 && (g_relay.dead || g_relay.tries >= 2))
+        probe_schedule(cur, rx_gen);
+#endif
     pthread_mutex_unlock(&g_relay_lock);
     return want_kf;
 }

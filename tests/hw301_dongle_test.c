@@ -456,6 +456,35 @@ static void test_paired_stream111(void) {
     assert(recv(fds[1], received, sizeof received, MSG_DONTWAIT) == sizeof received);
     assert(!memcmp(received, body, sizeof body) && received[0] == 0x55 && received[4] == 0xaa && car_tx_nonce[0] == 1);
 
+#if !CLUSTER_KEY_INPUT
+    relay_drop_locked(1);
+    unsigned gen = g_hu_gen;
+    probe_schedule(gen, g_rx_gen);
+    assert(probe.used && probe_current());
+    uint8_t msg[0x910] = {0};
+    void *data = msg;
+    uint32_t len = 1;
+    memcpy(msg + 0x49c, &data, sizeof data);
+    memcpy(msg + 0x4a0, &len, sizeof len);
+    probe.cid = 456;
+    probe.msg = msg;
+    input = resp;
+    probe_reply(msg); /* wrong CID */
+    assert(g_hu_gen == gen && g_car_port == 6200);
+    set_i64(find_stream(resp, 111), "streamConnectionID", 456);
+    set_i64(find_stream(resp, 111), "dataPort", 6300);
+    probe.msg = msg;
+    ++probe.rx;
+    probe_reply(msg); /* stale phone */
+    assert(g_hu_gen == gen && g_car_port == 6200);
+    --probe.rx;
+    probe.msg = msg;
+    probe_reply(msg);
+    assert(g_hu_gen == gen + 1 && g_car_port == 6300 && g_car_cid == 456);
+    assert(g_car_main_cid == 321 && car_tx_nonce[0] == 0);
+    probe_schedule(g_hu_gen, g_rx_gen);
+    assert(probe.hu == gen && !probe_current());
+#endif
     car_reset(1);
     assert(!car_paired && !g_hu_key_valid && !car_tx_nonce[0]);
     close(fds[1]);
