@@ -18,6 +18,7 @@ CFBinaryPlistV0Create
 CFBinaryPlistV0CreateWithData
 HTTPClientInvalidate
 _ZN6MEvent4typeEv
+_ZN8HTimerEx10getTimerIdEv
 _ZN8HTimerEx5startEi
 iAP2LinkPacketForIndex
 iAP2LinkQueueSendData

@@ -1494,6 +1494,57 @@ static void test_regressions(void) {
     t_release(ui);
     t_release(root);
 }
+
+static uint8_t test_app[0x2428];
+static int test_cp, test_bt, test_timer = -1;
+static uint8_t *fake_app(void) { return test_app; }
+static int fake_cp(void) { return test_cp; }
+static int fake_bt(void *p) { assert(p == test_app + BT_PROXY); return test_bt; }
+static int fake_id(void *t) { assert(t == test_app + BT_TIMER); return test_timer; }
+static int fake_active(void *t) { return fake_id(t) != -1; }
+static void fake_start(void *app, int ms) { assert(app == test_app && test_timer == -1); test_timer = ms; }
+static void fake_stop(void *app) { assert(app == test_app); test_timer = -1; }
+
+static void test_bt_session(void) {
+    void *timer = test_app + BT_TIMER;
+    bt_app = fake_app;
+    cp_connected = fake_cp;
+    bt_connected = fake_bt;
+    timer_id = fake_id;
+    timer_active = fake_active;
+    bt_start = fake_start;
+    bt_stop = fake_stop;
+    test_app[0x2424] = test_app[0x2151] = 1;
+
+    bt_event(BT_DOWN);
+    assert(test_timer == 3000 && !bt_session_blocks(timer, test_app));
+    assert(bt_retry_delay(timer, test_app, 1000) == 3000);
+    assert(bt_retry_delay(timer, test_app, 32000) == 3000);
+    assert(bt_retry_delay(test_app, test_app, 9000) == 9000);
+    bt_event(VIDEO_START);
+    assert(test_timer == 3000);
+    test_cp = 1; /* Session established while CP_CREATED is still queued. */
+    assert(bt_session_blocks(timer, test_app));
+    assert(bt_retry_delay(timer, test_app, 3000) == -1);
+    assert(!bt_session_blocks(test_app, test_app));
+    bt_event(CP_CREATED);
+    bt_event(BT_DOWN);
+    assert(test_timer == -1);
+    test_app[0x2424] = 2;
+    assert(!bt_session_blocks(timer, test_app));
+    test_app[0x2424] = 1;
+    test_cp = 0;
+    test_bt = 1;
+    bt_event(BT_DOWN);
+    assert(test_timer == -1);
+    test_bt = 0;
+    bt_event(VIDEO_START);
+    assert(test_timer == 3000);
+    test_timer = 42; /* Native replacement must survive cancellation. */
+    bt_event(USB_SWITCH);
+    assert(test_timer == 42);
+}
+
 int main(void) {
     bind_cf();
     r_client_invalidate = invalidate_client;
@@ -1530,13 +1581,14 @@ int main(void) {
     test_usb_recovery_budget();
     test_pwr_bridge();
     test_regressions();
+    test_bt_session();
     car_reset(1);
     t_release(k_type);
     t_release(k_conn);
     t_release(k_streams);
     t_release(k_displays);
     t_release(k_features);
-    puts("OK: native proxy isolation, car metadata/SETUP/keys, paired Stream 111, controls, reconnect, fail-closed crypto, route guidance "
+    puts("OK: native proxy isolation, car metadata/SETUP/keys, paired Stream 111, controls, Bluetooth session guard, reconnect, fail-closed crypto, route guidance "
          "and battery bridge");
     return 0;
 }
