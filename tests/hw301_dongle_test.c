@@ -456,6 +456,35 @@ static void test_paired_stream111(void) {
     assert(recv(fds[1], received, sizeof received, MSG_DONTWAIT) == sizeof received);
     assert(!memcmp(received, body, sizeof body) && received[0] == 0x55 && received[4] == 0xaa && car_tx_nonce[0] == 1);
 
+#if !CLUSTER_KEY_INPUT
+    relay_drop_locked(1);
+    unsigned gen = g_hu_gen;
+    probe_schedule(gen, g_rx_gen);
+    assert(probe.used && probe_current());
+    uint8_t msg[0x910] = {0};
+    void *data = msg;
+    uint32_t len = 1;
+    memcpy(msg + 0x49c, &data, sizeof data);
+    memcpy(msg + 0x4a0, &len, sizeof len);
+    probe.cid = 456;
+    probe.msg = msg;
+    input = resp;
+    probe_reply(msg); /* wrong CID */
+    assert(g_hu_gen == gen && g_car_port == 6200);
+    set_i64(find_stream(resp, 111), "streamConnectionID", 456);
+    set_i64(find_stream(resp, 111), "dataPort", 6300);
+    probe.msg = msg;
+    ++probe.rx;
+    probe_reply(msg); /* stale phone */
+    assert(g_hu_gen == gen && g_car_port == 6200);
+    --probe.rx;
+    probe.msg = msg;
+    probe_reply(msg);
+    assert(g_hu_gen == gen + 1 && g_car_port == 6300 && g_car_cid == 456);
+    assert(g_car_main_cid == 321 && car_tx_nonce[0] == 0);
+    probe_schedule(g_hu_gen, g_rx_gen);
+    assert(probe.hu == gen && !probe_current());
+#endif
     car_reset(1);
     assert(!car_paired && !g_hu_key_valid && !car_tx_nonce[0]);
     close(fds[1]);
@@ -1494,6 +1523,57 @@ static void test_regressions(void) {
     t_release(ui);
     t_release(root);
 }
+
+static uint8_t test_app[0x2428];
+static int test_cp, test_bt, test_timer = -1;
+static uint8_t *fake_app(void) { return test_app; }
+static int fake_cp(void) { return test_cp; }
+static int fake_bt(void *p) { assert(p == test_app + BT_PROXY); return test_bt; }
+static int fake_id(void *t) { assert(t == test_app + BT_TIMER); return test_timer; }
+static int fake_active(void *t) { return fake_id(t) != -1; }
+static void fake_start(void *app, int ms) { assert(app == test_app && test_timer == -1); test_timer = ms; }
+static void fake_stop(void *app) { assert(app == test_app); test_timer = -1; }
+
+static void test_bt_session(void) {
+    void *timer = test_app + BT_TIMER;
+    bt_app = fake_app;
+    cp_connected = fake_cp;
+    bt_connected = fake_bt;
+    timer_id = fake_id;
+    timer_active = fake_active;
+    bt_start = fake_start;
+    bt_stop = fake_stop;
+    test_app[0x2424] = test_app[0x2151] = 1;
+
+    bt_event(BT_DOWN);
+    assert(test_timer == 3000 && !bt_session_blocks(timer, test_app));
+    assert(bt_retry_delay(timer, test_app, 1000) == 3000);
+    assert(bt_retry_delay(timer, test_app, 32000) == 3000);
+    assert(bt_retry_delay(test_app, test_app, 9000) == 9000);
+    bt_event(VIDEO_START);
+    assert(test_timer == 3000);
+    test_cp = 1; /* Session established while CP_CREATED is still queued. */
+    assert(bt_session_blocks(timer, test_app));
+    assert(bt_retry_delay(timer, test_app, 3000) == -1);
+    assert(!bt_session_blocks(test_app, test_app));
+    bt_event(CP_CREATED);
+    bt_event(BT_DOWN);
+    assert(test_timer == -1);
+    test_app[0x2424] = 2;
+    assert(!bt_session_blocks(timer, test_app));
+    test_app[0x2424] = 1;
+    test_cp = 0;
+    test_bt = 1;
+    bt_event(BT_DOWN);
+    assert(test_timer == -1);
+    test_bt = 0;
+    bt_event(VIDEO_START);
+    assert(test_timer == 3000);
+    test_timer = 42; /* Native replacement must survive cancellation. */
+    bt_event(USB_SWITCH);
+    assert(test_timer == 42);
+}
+
 int main(void) {
     bind_cf();
     r_client_invalidate = invalidate_client;
@@ -1530,13 +1610,14 @@ int main(void) {
     test_usb_recovery_budget();
     test_pwr_bridge();
     test_regressions();
+    test_bt_session();
     car_reset(1);
     t_release(k_type);
     t_release(k_conn);
     t_release(k_streams);
     t_release(k_displays);
     t_release(k_features);
-    puts("OK: native proxy isolation, car metadata/SETUP/keys, paired Stream 111, controls, reconnect, fail-closed crypto, route guidance "
+    puts("OK: native proxy isolation, car metadata/SETUP/keys, paired Stream 111, controls, Bluetooth session guard, reconnect, fail-closed crypto, route guidance "
          "and battery bridge");
     return 0;
 }
